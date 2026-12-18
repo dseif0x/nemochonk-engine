@@ -32,14 +32,14 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, short context | 62 tok/s with speculation, 59 without | 20.5 tok/s |
-| Generation with `--ctx 262144`, after a 16K prompt | 57 tok/s with speculation, 51 without | 1.3 tok/s at 26K |
+| Generation, chat session through the server with `--ctx 262144` (12 turns: English, German, code, a 9K-token document; general hot list) | 55 to 64 tok/s with speculation (60 on average), 54 to 57 without | 20.5 tok/s |
+| Generation right after a 16K-token prompt | 53 tok/s without speculation | 1.3 tok/s at 26K |
 | Prefill, 4,096-token prompt | 1,400 tok/s | 294 tok/s |
 | Prefill, 16K-token prompt | 2,070 tok/s | |
 | Prefill, 29K-token prompt | 1,500 tok/s | |
 | Prefill of 16K tokens at position 230,000 | 1,300 tok/s | |
 | 239K-token prompt through the server (`--ctx 262144`), then find one sentence in it | 175 s (1,370 tok/s), found | |
-| VRAM | 11.6 GB (4.3 dense, 4.4 to 6.1 expert cache) | 11.4 GB |
+| VRAM | 11.7 GB (4.3 dense, up to 6.3 expert cache) | 11.4 GB |
 
 Prefill takes up to 16,384 tokens at a time (`--wide`). They walk the layers as
 sub-batches of 4,096 (`--batch`), one behind the other, each with its own
@@ -81,6 +81,16 @@ How the speed came about, each step measured on a 1,600-token text:
 | CPU experts run while the GPU does the layer's mixer | 55.9, 60.1 with speculation |
 | prefill scratch memory holds experts while generating | 58.8, 62.2 with speculation |
 
+Those numbers are for one text with an expert list trained on the same text. A
+chat session with a general list ran at 46 to 55 tok/s (51 % of the expert calls
+on the GPU). The two steps after that are about which experts are in VRAM:
+
+| step | chat session, `--ctx 262144`, no speculation |
+|---|---|
+| before | 46 to 55 tok/s, 33 to 60 % of expert calls on the GPU |
+| the KV cache lives inside the expert cache and grows with the context: 2,015 expert slots for a short chat instead of 1,426 | |
+| the cache follows the text (short half-life, uploads in the background) | 54 to 57 tok/s, 58 to 75 % on the GPU |
+
 Where the time of a token goes, and what bounds it: every token reads all dense
 weights once, 4.3 GB as FP8. This card reads cold memory at 470 GB/s (measured),
 so that is 9.2 ms. Its 280 expert calls read another 0.94 GB: 1.4 ms for the
@@ -89,9 +99,26 @@ about 50 GB/s (5.6 ms). A layer's experts take their input from before the
 layer's mixer, so the CPU works on them while the GPU reads the mixer's weights;
 what does not fit under that overlap is waiting time. Without speculation the
 ceiling of this card is 1 / (9.2 + 1.4 ms) = 94 tok/s, reached only if no time
-at all were lost between 500 kernel launches and to the CPU; the engine is at
-59. Speculation shares the dense read between two tokens but not the experts,
-and a wrong guess wastes them: it adds 5 to 10 %.
+at all were lost between 500 kernel launches and to the CPU. Measured with every
+expert call forced onto the GPU (wrong weights, right cost), a token takes
+16.4 ms (61 tok/s): the GPU is busy 95 % of that time, at 320 GB/s on average
+instead of 470, because half of the launches are small kernels that do not read
+weights or read too little to reach full speed. A pass with a guess takes
+22.7 ms there for 1.65 tokens (73 tok/s). The CPU reads experts at 52 GB/s, with
+4 threads as with 16: that is the memory, not the kernel (2 x 32 GB DDR5-6400).
+So what is left to win is the share of expert calls that find their expert in
+VRAM.
+
+Which experts to keep there: expert use comes in bursts. On the trace of the
+chat session, the best fixed set of 2,015 experts covers 51 % of the calls, and
+an all-knowing cache with free uploads would reach 86 %. The cache therefore
+counts uses with a half-life of 48 tokens and swaps in the background: after a
+forward pass, experts that were missing and now have about four recent uses more
+than the coldest cached ones are copied to their slots by a thread on its own
+stream (about 5 per token), and are used from the next token on. A prompt counts
+like 256 tokens of fresh use. `tools/cache_sim.py` replays a trace recorded with
+`NC_TRACE=file` against such policies; the one in the engine was picked there
+(66 % in the simulation, 58 to 75 % measured).
 
 Speculative decoding: the model ships a small extra layer (MTP, `blk.40`) that
 predicts the token after next from the trunk's last state. The engine lets it
@@ -111,10 +138,12 @@ drawn from the trunk's distribution as usual and the guess only has to match it.
   scale per 32 weights, which is what the model's config says it was trained for.
   Perplexity on a 600-token text: 3.336 (FP8) against 3.347 (BF16). `--bf16`
   keeps them as stored.
-- **GPU, expert cache** (whatever VRAM is left, about 2,100 experts): the most
-  used routed experts, kept 4-bit and evaluated by a native MXFP4 kernel. Expert
-  use is very skewed: 2,000 of the 14,336 experts cover 71 % of the calls. LFU
-  with aging; `--hot-file` saves the usage at exit and preloads at start.
+- **GPU, expert cache** (whatever VRAM is left, about 2,000 experts): the
+  recently most used routed experts, kept 4-bit and evaluated by a native MXFP4
+  kernel. `--hot-file` saves the long-term usage at exit and preloads at start.
+  The same memory also holds the KV cache, which starts with room for 16,384
+  positions and doubles when the context outgrows it (taking expert slots, up to
+  450 at 256K), and the scratch memory of a long prompt while it is read.
 - **CPU, the other experts** (49.6 GB MXFP4 in the page cache): evaluated straight
   from the 4-bit blocks with AVX-512, rows split over the cores.
 
@@ -170,8 +199,9 @@ preloading; it is just not updated at exit.
   continues from there (the usual case: the client drops the reasoning).
 - `--hot-file` remembers which experts were hot; they are back in VRAM 0.6 s
   after the next start. Without it the first few hundred tokens run slower.
-- Options: `--ctx N` (each 1,000 tokens of context cost about 6 MB of VRAM, taken
-  from the expert cache), `--batch N` and `--wide N` (prefill sub-batch and tokens per expert pass, defaults 4096 and 16384; their scratch memory comes out of the expert cache, `--batch 256` gives the cache about 2.5 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`,
+- Options: `--ctx N` (the largest context; each 1,000 tokens that are in use cost
+  about 6 MB of VRAM, taken from the expert cache as the context grows and given
+  back when a shorter conversation starts), `--batch N` and `--wide N` (prefill sub-batch and tokens per expert pass, defaults 4096 and 16384; their scratch memory comes out of the expert cache, `--batch 256` gives the cache about 2.5 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`,
   `--api-key k` (or `NC_API_KEY`, or `--api-key-file f`: first line of the file), `--reasoning-effort low|high|max` (default for
   requests that do not say), `--expert-cache-mb N`, `--no-spec` (no speculative decoding), `--bf16`.
 - `timings.draft_n` and `timings.draft_n_accepted` in the response count the guesses.
@@ -188,7 +218,11 @@ Options: `--tokens-file f`, `--batch N`, `--wide N` (prefill, defaults 4096 and 
 `--threads N` (physical cores), `--expert-cache-mb N` (0 turns the VRAM cache off),
 `--hot-file f`, `--spec` (generate with speculative decoding), `--no-mtp` (do not load
 the MTP layer), `--bf16`, `--bf16-head`, `--dump-logits f`, `--dump-layers f`.
-`NC_PROFILE=1` prints the time per stage, `NC_PREFAULT=1` faults the model in at start.
+`NC_PROFILE=1` prints the time per stage, `NC_PREFAULT=1` faults the model in at start,
+`NC_TRACE=file` records which experts every pass used (for `tools/cache_sim.py`),
+`NC_FAKE_HITS=1` treats every expert as cached (timing only, wrong output),
+`NC_KV_STATIC=1` gives the KV cache its own memory for the full `--ctx`,
+`NC_XC_HALF`, `NC_XC_ADD`, `NC_XC_THR`, `NC_XC_BUDGET` set the cache policy.
 
 ## Correctness
 
@@ -219,6 +253,11 @@ logits, the residual streams per layer and the MoE intermediates; `tools/compare
   99.4 %, KL 0.0007, 4.552.
 - `tools/needle_test.py` hides a sentence in a long prompt and asks for it:
   found at 60K and at 239K tokens.
+- KV cache inside the expert cache: the same tokens as with a KV cache of fixed
+  size, for a prompt that needs the larger cache from the start (29K tokens) and
+  for a generation that crosses 16,384 positions; through the server, a chat, a
+  60K-token prompt, a chat, a 20K-token prompt and a chat in a row (the cache
+  grows and shrinks): both sentences found.
 - Tokenizer: identical ids to `llama-tokenize` on 150,000 tokens of prose, code
   and an edge-case file (numbers, mixed case, scripts, emoji, whitespace runs).
 - Chat template: `tools/template_check.py` renders requests with the original

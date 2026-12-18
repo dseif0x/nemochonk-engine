@@ -20,6 +20,7 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 
 namespace nc {
@@ -61,6 +62,7 @@ struct Layer {
     float *idx_q_norm = nullptr, *idx_q_norm_b = nullptr, *idx_k_norm = nullptr, *idx_k_norm_b = nullptr;
     // KV cache: attention keys, values and indexer keys, fp32 or 8-bit blocks (see struct KV)
     float *cache_k = nullptr, *cache_v = nullptr, *cache_ik = nullptr;
+    bool has_kv = false;    // 8-bit KV cache (qk, sk, ...)
     int8_t *qk = nullptr, *qv = nullptr, *qik = nullptr;
     uint16_t *sk = nullptr, *sv = nullptr, *sik = nullptr;
 
@@ -109,6 +111,7 @@ struct Scratch {
     // the batch
     int nB = 0;                                // tokens
     int set_cap = 0;                           // tokens the buffers hold
+    int att_cap = 1;                           // queries per attention chunk
     int pos0 = 0;                              // position of the first token
     std::future<double> cpu_job;               // CPU experts of the current MoE layer
     int cpu_layer = -1;
@@ -145,7 +148,25 @@ struct Engine::Impl : Scratch {
     std::vector<int32_t> xc_slot_of;           // [layer][expert] -> slot or -1
     std::vector<int32_t> xc_owner;             // slot -> layer*n_expert+expert
     std::vector<float> xc_count;               // decayed use counts, [layer][expert]
-    int xc_fill_budget = 0, xc_swap_budget = 0;
+    // The cache follows the text: expert use comes in bursts, so the choice goes by a count
+    // with a short half-life (xc_fast, in units of xc_inc, which grows instead of the counts
+    // shrinking). xc_count is the long memory behind the hot file.
+    std::vector<float> xc_fast;
+    float xc_inc = 1.0f;
+    float xc_half = getenv("NC_XC_HALF") ? (float) atof(getenv("NC_XC_HALF")) : 48.0f;     // tokens
+    float xc_thr = getenv("NC_XC_THR") ? (float) atof(getenv("NC_XC_THR")) : 1.25f;        // a newcomer needs thr * victim + add uses
+    float xc_add = getenv("NC_XC_ADD") ? (float) atof(getenv("NC_XC_ADD")) : 4.0f;
+    int xc_budget = getenv("NC_XC_BUDGET") ? atoi(getenv("NC_XC_BUDGET")) : 24;            // uploads started per forward pass
+    std::vector<int> tok_keys;                 // the experts the current pass used
+    void fast_age(double tokens) {
+        xc_inc *= (float) std::pow(2.0, tokens / xc_half);
+        if (xc_inc > 1e18f) { for (float & c : xc_fast) c /= xc_inc; xc_inc = 1.0f; }
+    }
+    FILE * trace_f = getenv("NC_TRACE") ? fopen(getenv("NC_TRACE"), "wb") : nullptr;   // expert uses, for cache policy studies
+    float prompt_fw = 1.0f;                    // the same for the short-lived counts (NC_PROMPT_FAST tokens)
+    int prompt_fspan = getenv("NC_PROMPT_FAST") ? atoi(getenv("NC_PROMPT_FAST")) : 256;
+    float prompt_w = 1.0f;                     // weight of a prompt token in the use counts
+    int prompt_span = getenv("NC_PROMPT_SPAN") ? atoi(getenv("NC_PROMPT_SPAN")) : 2048;
     uint64_t aged_tokens = 0;                  // tokens outside the wide prefill: they age the use counts
     // MTP head / speculative decoding
     bool has_mtp = false;
@@ -153,6 +174,7 @@ struct Engine::Impl : Scratch {
     int hb_first = -1;
     float * ck_h = nullptr;                    // the row of the checkpoint position - 1
     int mtp_pos = 0;                           // positions the MTP head has consumed
+    int draft_v = 0;                           // rows of the output matrix a draft looks at (NC_DRAFT_V)
     int32_t mtp_ahead = -1;                    // the token it consumed at n_pos, ahead of the trunk
     bool spec_pipe = getenv("NC_SPEC_PIPE") && atoi(getenv("NC_SPEC_PIPE"));   // experiment: slower, each half reads the dense weights
     bool moe_early = !getenv("NC_MOE_EARLY") || atoi(getenv("NC_MOE_EARLY"));   // CPU experts overlap the layer's mixer
@@ -197,6 +219,11 @@ struct Engine::Impl : Scratch {
             { std::lock_guard<std::mutex> lk(t_mu); t_stop = true; }
             t_cv.notify_all();
             t_thread.join(); t_thread2.join();
+        }
+        if (xu_thread.joinable()) {
+            { std::lock_guard<std::mutex> lk(xu_mu); xu_stop = true; }
+            xu_cv.notify_all();
+            xu_thread.join();
         }
         save_hot_file();
         if (tp_calls) fprintf(stderr, "expert waves: %ld GEMM calls, host time in the calls %.2f s%s\n", tp_calls, tp_gemm_host / 1e3, tprof ? "" : " (NC_TPROF=1 for GPU times)");
@@ -310,6 +337,7 @@ struct Engine::Impl : Scratch {
         const std::string a = "nemochonk.";
         E = (int) gg.u(a + "embedding_length");
         V = (int) gg.u(a + "vocab_size");
+        draft_v = std::clamp(getenv("NC_DRAFT_V") ? atoi(getenv("NC_DRAFT_V")) : V, 1024, V);
         S = (int) gg.u(a + "hyper_connection.count");
         const int n_all = (int) gg.u(a + "block_count");
         n_layer = n_all - (int) gg.u(a + "nextn_predict_layers");
@@ -393,9 +421,7 @@ struct Engine::Impl : Scratch {
                 l.idx_k_norm_b = fvec(b + "indexer.k_norm.bias");
                 const size_t nc = (size_t) opt.n_ctx;
                 if (opt.kv_q8) {
-                    l.qk = dalloc<int8_t>(nc * head_dim); l.sk = dalloc<uint16_t>(nc * head_dim / 32);
-                    l.qv = dalloc<int8_t>(nc * head_dim); l.sv = dalloc<uint16_t>(nc * head_dim / 32);
-                    l.qik = dalloc<int8_t>(nc * idx_dim); l.sik = dalloc<uint16_t>(nc * idx_dim / 32);
+                    l.has_kv = true;               // placed by kv_init (inside the expert cache when it fits)
                 } else {
                     l.cache_k = dalloc<float>(nc * head_dim);
                     l.cache_v = dalloc<float>(nc * head_dim);
@@ -499,7 +525,9 @@ struct Engine::Impl : Scratch {
     void alloc_scratch(Scratch & s, int cap, int moe_cap) {   // moe_cap: tokens of one expert pass
         s.set_cap = cap;
         const size_t B = cap, N = moe_cap;
-        const size_t C = Bset;                     // attention runs in chunks of Bset queries
+        // attention runs in chunks of att_cap queries; the indexer scores of a chunk take n_ctx floats per query
+        s.att_cap = cap > Bset ? Bset : std::min(Bset, std::max(8, (int) (((size_t) 32 << 20) / ((size_t) 4 * opt.n_ctx))));
+        const size_t C = s.att_cap;
         const size_t wide = std::max(gC + gH * gV + gH + gH * gR, 12288);
         s.streams = dalloc<float>(B * E * S);
         s.cur = dalloc<float>(B * E); s.routed = dalloc<float>(B * E); s.upd = dalloc<float>(B * E);
@@ -529,6 +557,7 @@ struct Engine::Impl : Scratch {
     std::vector<int> lent_keys;                // the experts that were in it
     void lend() {
         if (lent || xc_slots == xc_fixed) { lent = true; return; }
+        xc_drain(true);
         CU(cudaDeviceSynchronize());
         lent_keys.clear();
         for (int sl = xc_fixed; sl < xc_slots; ++sl) {
@@ -546,26 +575,42 @@ struct Engine::Impl : Scratch {
         if (xc_all == 0) return;
         CU(cudaDeviceSynchronize());
         xc_slots = xc_all; xc_all = 0;
-        // back in: the hottest of the experts that had to leave and of those that are not cached
-        std::sort(lent_keys.begin(), lent_keys.end(), [&](int a, int b) { return xc_count[a] > xc_count[b]; });
-        for (int key : lent_keys) {
-            if (xc_filled >= xc_slots) break;
-            if (xc_slot_of[key] < 0) upload_expert(key, xc_filled++);
-        }
         lent_keys.clear();
+        xc_rerank();                           // the free slots fill up in the background, hottest experts first
     }
     void init_expert_cache(size_t arena_need) {
         xc_slot_of.assign(layers.size() * (size_t) n_expert, -1);
         xc_count.assign(layers.size() * (size_t) n_expert, 0.0f);
+        xc_fast.assign(xc_count.size(), 0.0f);
         xc_down_off = (size_t) xc_nff * (n_lat / 32) * 17;
         xc_slot_bytes = xc_down_off + (size_t) n_lat * (xc_nff / 32) * 17;
         size_t free_b = 0, total_b = 0;
         CU(cudaMemGetInfo(&free_b, &total_b));
-        const size_t reserve = (size_t) 256 << 20;
+        const size_t reserve = (size_t) (getenv("NC_RESERVE_MB") ? atoi(getenv("NC_RESERVE_MB")) : 128) << 20;
+        if (getenv("NC_ALLOC")) fprintf(stderr, "device memory: %zu MB free of %zu MB\n", free_b >> 20, total_b >> 20);
         size_t budget = free_b > reserve ? free_b - reserve : 0;
         if (opt.expert_cache_mb >= 0) budget = std::min(budget, (size_t) opt.expert_cache_mb << 20);
         xc_slots = (int) (budget / xc_slot_bytes);
         const int n_arena = (int) ((arena_need + xc_slot_bytes - 1) / xc_slot_bytes);
+        // The KV cache grows with the context inside the cache's memory (see kv_resize) when
+        // that leaves experts at the full context; otherwise it gets its own memory up front.
+        kv_unit = 0;
+        for (auto & l : layers) if (l.has_kv) kv_unit += 2 * (head_dim + head_dim / 16) + idx_dim + idx_dim / 16;
+        kv_elastic = kv_unit && !getenv("NC_KV_STATIC") && xc_slots - n_arena - kv_gap_for(kv_round(opt.n_ctx)) >= 64;
+        if (kv_unit && !kv_elastic) {
+            const size_t nc = (size_t) kv_round(opt.n_ctx);
+            for (auto & l : layers) {
+                if (!l.has_kv) continue;
+                l.qk = dalloc<int8_t>(nc * head_dim); l.sk = dalloc<uint16_t>(nc * head_dim / 32);
+                l.qv = dalloc<int8_t>(nc * head_dim); l.sv = dalloc<uint16_t>(nc * head_dim / 32);
+                l.qik = dalloc<int8_t>(nc * idx_dim); l.sik = dalloc<uint16_t>(nc * idx_dim / 32);
+            }
+            kv_cap = (int) nc;
+            CU(cudaMemGetInfo(&free_b, &total_b));
+            budget = free_b > reserve ? free_b - reserve : 0;
+            if (opt.expert_cache_mb >= 0) budget = std::min(budget, (size_t) opt.expert_cache_mb << 20);
+            xc_slots = (int) (budget / xc_slot_bytes);
+        }
         if (arena_need && xc_slots <= n_arena) {            // no room to share: the arena on its own, the cache from the rest
             arena = dalloc<uint8_t>(arena_need); arena_size = arena_need;
             budget = budget > arena_need ? budget - arena_need : 0;
@@ -573,18 +618,141 @@ struct Engine::Impl : Scratch {
             xc_fixed = xc_slots;
             if (xc_slots > 0) xc_pool = dalloc<uint8_t>((size_t) xc_slots * xc_slot_bytes);
         } else if (xc_slots > 0) {
+            // memory order: experts | KV cache (grows downwards from the arena) | arena
             xc_pool = dalloc<uint8_t>((size_t) xc_slots * xc_slot_bytes);
+            arena = xc_pool + (size_t) (xc_slots - n_arena) * xc_slot_bytes; arena_size = (size_t) n_arena * xc_slot_bytes;
+            xc_owner.assign(xc_slots, -1);
+            if (kv_elastic) {
+                kv_cap = kv_round(std::min(opt.n_ctx, KV_STEP));
+                xc_gap = kv_gap_for(kv_cap);
+                xc_slots -= xc_gap;
+                kv_bind(kv_cap);
+                kv_clear(0, kv_cap);
+            }
             xc_fixed = xc_slots - n_arena;
-            arena = xc_pool + (size_t) xc_fixed * xc_slot_bytes; arena_size = (size_t) n_arena * xc_slot_bytes;
         }
+        xc_pending.assign(std::max<size_t>(xc_owner.size(), (size_t) std::max(xc_slots, 0)), 0);
         if (xc_slots > 0) {
             xc_stage = pinned<uint8_t>(xc_slot_bytes);
-            xc_owner.assign(xc_slots, -1);
+            if (xc_owner.empty()) xc_owner.assign(xc_slots, -1);
         }
         fprintf(stderr, "expert cache: %d slots (%.2f GiB) of %zu experts", xc_slots,
                 (double) xc_slots * xc_slot_bytes / 1073741824.0, xc_count.size());
         if (xc_slots > xc_fixed) fprintf(stderr, "; %d of them make room while a long prompt is read", xc_slots - xc_fixed);
+        if (kv_elastic) fprintf(stderr, "; the context takes up to %d more as it grows", kv_gap_for(kv_round(opt.n_ctx)) - xc_gap);
         fprintf(stderr, "\n");
+    }
+
+    // ---- KV cache inside the expert cache. It sits right below the arena and holds kv_cap
+    // positions; when the context outgrows it, it grows downwards over expert slots (kv_resize),
+    // and a new, shorter conversation gives them back. A short chat with a large --ctx
+    // therefore has as many experts in VRAM as with a small one.
+    static constexpr int KV_STEP = 16384;
+    bool kv_elastic = false;
+    int kv_cap = 0;                            // positions the KV cache holds
+    int xc_gap = 0;                            // expert slots it covers
+    size_t kv_unit = 0;                        // bytes per position, all layers
+    static int kv_round(int n) { return (n + 63) & ~63; }
+    int kv_gap_for(int cap) const { return (int) (((size_t) cap * kv_unit + xc_slot_bytes - 1) / xc_slot_bytes); }
+    int kv_level(int need) const {
+        int cap = KV_STEP;
+        while (cap < need) cap *= 2;
+        return kv_round(std::min(cap, opt.n_ctx));
+    }
+    // slot number -> place in the pool: the slots behind xc_fixed are the arena's
+    int phys(int slot) const { return slot < xc_fixed ? slot : slot + xc_gap; }
+    struct KvArr { uint8_t ** p; size_t unit; };
+    std::vector<KvArr> kv_arrays() {
+        std::vector<KvArr> a;
+        for (auto & l : layers) {
+            if (!l.has_kv) continue;
+            a.push_back({(uint8_t **) &l.qk, (size_t) head_dim}); a.push_back({(uint8_t **) &l.sk, (size_t) head_dim / 16});
+            a.push_back({(uint8_t **) &l.qv, (size_t) head_dim}); a.push_back({(uint8_t **) &l.sv, (size_t) head_dim / 16});
+            a.push_back({(uint8_t **) &l.qik, (size_t) idx_dim}); a.push_back({(uint8_t **) &l.sik, (size_t) idx_dim / 16});
+        }
+        return a;
+    }
+    // the arrays end at the arena: array i of a cache of `cap` positions starts cap * (bytes of i and the arrays behind it) before it
+    void kv_bind(int cap) {
+        size_t rest = kv_unit;
+        for (auto & a : kv_arrays()) { *a.p = arena - (size_t) cap * rest; rest -= a.unit; }
+    }
+    void kv_clear(int from, int to) {
+        if (to <= from) return;
+        for (auto & a : kv_arrays()) CU(cudaMemset(*a.p + (size_t) from * a.unit, 0, (size_t) (to - from) * a.unit));
+    }
+    // the cache gets room for `cap` positions; the first `keep` positions survive
+    void kv_resize(int cap, int keep) {
+        if (!kv_elastic || cap == kv_cap) return;
+        CU(cudaDeviceSynchronize());
+        keep = std::min(kv_round(keep), std::min(cap, kv_cap));
+        const auto arrs = kv_arrays();
+        const int old = kv_cap;
+        std::vector<uint8_t *> src;
+        for (auto & a : arrs) src.push_back(*a.p);
+        auto move = [&](size_t i) {            // in pieces no longer than the distance, in the direction that never overwrites unread data
+            const size_t n = (size_t) keep * arrs[i].unit;
+            uint8_t * d = *arrs[i].p; const uint8_t * s0 = src[i];
+            if (!n || d == s0) return;
+            const size_t dist = d < s0 ? (size_t) (s0 - d) : (size_t) (d - s0);
+            const size_t piece = std::min(n, dist);
+            if (d < s0) for (size_t o = 0; o < n; o += piece) CU(cudaMemcpy(d + o, s0 + o, std::min(piece, n - o), cudaMemcpyDeviceToDevice));
+            else for (size_t o = n; o > 0;) { const size_t c = std::min(piece, o); o -= c; CU(cudaMemcpy(d + o, s0 + o, c, cudaMemcpyDeviceToDevice)); }
+        };
+        if (cap > old) {                       // grows: every array moves down, the first one first
+            xc_set_gap(kv_gap_for(cap));
+            kv_bind(cap);
+            for (size_t i = 0; i < arrs.size(); ++i) move(i);
+        } else {                               // shrinks: every array moves up, the last one first
+            kv_bind(cap);
+            for (size_t i = arrs.size(); i-- > 0;) move(i);
+            xc_set_gap(kv_gap_for(cap));
+        }
+        kv_cap = cap;
+        kv_clear(keep, cap);
+        CU(cudaDeviceSynchronize());
+    }
+    // the KV cache covers `gap` slots now: the experts in the way leave, or freed slots join the cache
+    void xc_set_gap(int gap) {
+        const int d = gap - xc_gap;
+        if (d) xc_drain(true);
+        if (d > 0) {
+            if (d > xc_fixed) throw std::runtime_error("no room for the KV cache");
+            for (int sl = xc_fixed - d; sl < xc_fixed; ++sl) {
+                if (xc_owner[sl] < 0) continue;
+                if (lent) lent_keys.push_back(xc_owner[sl]);
+                xc_slot_of[xc_owner[sl]] = -1; xc_owner[sl] = -1;
+            }
+            if (!lent) {                       // the arena's slots keep their place and get the numbers below
+                for (int sl = xc_fixed; sl < xc_slots; ++sl) {
+                    xc_owner[sl - d] = xc_owner[sl]; xc_owner[sl] = -1;
+                    if (xc_owner[sl - d] >= 0) xc_slot_of[xc_owner[sl - d]] = sl - d;
+                }
+                xc_filled -= std::clamp(xc_filled - (xc_fixed - d), 0, d);
+            } else {
+                xc_all -= d;
+                xc_filled = std::min(xc_filled, xc_slots - d);
+            }
+            xc_slots -= d; xc_fixed -= d; xc_gap = gap;
+        } else if (d < 0) {
+            const int e = -d, fixed0 = xc_fixed, filled0 = xc_filled;
+            if (!lent) {
+                for (int sl = xc_slots; sl-- > fixed0;) {
+                    xc_owner[sl + e] = xc_owner[sl]; xc_owner[sl] = -1;
+                    if (xc_owner[sl + e] >= 0) xc_slot_of[xc_owner[sl + e]] = sl + e;
+                }
+            } else xc_all += e;
+            xc_slots += e; xc_fixed += e; xc_gap = gap;
+            if (!lent && filled0 > fixed0) {   // the new slots are filled from the top, so that the used slots stay one block
+                int top = filled0 + e - 1;
+                for (int h = fixed0; h < fixed0 + e && top >= fixed0 + e; ++h, --top) {
+                    CU(cudaMemcpy(xc_pool + (size_t) phys(h) * xc_slot_bytes, xc_pool + (size_t) phys(top) * xc_slot_bytes,
+                                  xc_slot_bytes, cudaMemcpyDeviceToDevice));
+                    xc_owner[h] = xc_owner[top]; xc_owner[top] = -1;
+                    xc_slot_of[xc_owner[h]] = h;
+                }
+            }
+        }
     }
 
     // one MXFP4 matrix: [rows][nblk][17 B] -> nibbles [rows][nblk][16 B] + exponents [rows][nblk]
@@ -605,7 +773,7 @@ struct Engine::Impl : Scratch {
         const size_t up_sz = xc_down_off, dn_sz = xc_slot_bytes - xc_down_off;
         repack(l.up_exps + e * up_sz, xc_stage, xc_nff, n_lat / 32);
         repack(l.down_exps + e * dn_sz, xc_stage + xc_down_off, n_lat, xc_nff / 32);
-        CU(cudaMemcpy(xc_pool + (size_t) slot * xc_slot_bytes, xc_stage, xc_slot_bytes, cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(xc_pool + (size_t) phys(slot) * xc_slot_bytes, xc_stage, xc_slot_bytes, cudaMemcpyHostToDevice));
         if (xc_owner[slot] >= 0) xc_slot_of[xc_owner[slot]] = -1;
         xc_owner[slot] = key;
         xc_slot_of[key] = slot;
@@ -613,33 +781,119 @@ struct Engine::Impl : Scratch {
         tm.upload_ms += now_ms() - t0;
     }
 
-    // after a MoE layer ran: count the uses, fill free slots, replace cold experts by hotter ones
-    void cache_maintain(const std::vector<int> & used_keys) {
-        if (xc_slots == 0) return;
-        static thread_local std::vector<int> cand;
-        cand.clear();
-        for (int key : used_keys) {
-            xc_count[key] += 1.0f;
-            if (xc_slot_of[key] >= 0) continue;
-            if (xc_filled < xc_slots) {
-                if (xc_fill_budget > 0) { upload_expert(key, xc_filled++); --xc_fill_budget; }
-            } else {
-                cand.push_back(key);
-            }
+    // ---- uploads in the background: a thread copies an expert to its slot while the model
+    // keeps running. The slot is not used (xc_slot_of = -2) until the copy is complete, and
+    // uploads start only between forward passes, when no kernel reads the slot's old content.
+    struct XuJob { int key, slot; uint8_t * dst; };
+    std::thread xu_thread;
+    std::mutex xu_mu;
+    std::condition_variable xu_cv, xu_idle;
+    std::deque<XuJob> xu_q;
+    std::vector<XuJob> xu_done;
+    bool xu_busy = false, xu_stop = false;
+    std::vector<char> xc_pending;              // per slot: an upload is on its way
+    void xu_loop() {
+        cudaStream_t st; uint8_t * stage;
+        if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess || cudaMallocHost((void **) &stage, xc_slot_bytes) != cudaSuccess) {
+            fprintf(stderr, "expert uploader: no stream\n"); abort();
         }
-        if (cand.empty() || xc_swap_budget <= 0) return;
-        std::sort(cand.begin(), cand.end(), [&](int a, int b) { return xc_count[a] > xc_count[b]; });
-        cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
-        for (int key : cand) {
-            if (xc_swap_budget <= 0) break;
-            int victim = 0;
-            for (int sl = 1; sl < xc_slots; ++sl) if (xc_count[xc_owner[sl]] < xc_count[xc_owner[victim]]) victim = sl;
-            if (xc_count[key] <= 1.25f * xc_count[xc_owner[victim]] + 1.0f) break;
-            upload_expert(key, victim);
-            --xc_swap_budget;
+        for (;;) {
+            XuJob j;
+            {
+                std::unique_lock<std::mutex> lk(xu_mu);
+                xu_cv.wait(lk, [&] { return xu_stop || !xu_q.empty(); });
+                if (xu_stop) break;
+                j = xu_q.front(); xu_q.pop_front(); xu_busy = true;
+            }
+            const Layer & l = layers[j.key / n_expert];
+            const int e = j.key % n_expert;
+            repack(l.up_exps + e * xc_down_off, stage, xc_nff, n_lat / 32);
+            repack(l.down_exps + e * (xc_slot_bytes - xc_down_off), stage + xc_down_off, n_lat, xc_nff / 32);
+            if (cudaMemcpyAsync(j.dst, stage, xc_slot_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
+                fprintf(stderr, "expert uploader: copy failed\n"); abort();
+            }
+            { std::lock_guard<std::mutex> lk(xu_mu); xu_done.push_back(j); xu_busy = false; }
+            xu_idle.notify_all();
+        }
+        cudaFreeHost(stage); cudaStreamDestroy(st);
+    }
+    void xc_enqueue(int key, int slot) {
+        if (!xu_thread.joinable()) xu_thread = std::thread([this] { xu_loop(); });
+        if (xc_owner[slot] >= 0) xc_slot_of[xc_owner[slot]] = -1;
+        xc_owner[slot] = key; xc_slot_of[key] = -2; xc_pending[slot] = 1;
+        { std::lock_guard<std::mutex> lk(xu_mu); xu_q.push_back({key, slot, xc_pool + (size_t) phys(slot) * xc_slot_bytes}); }
+        xu_cv.notify_one();
+        ++tm.expert_uploads;
+    }
+    // finished uploads become usable; wait = true: all of them
+    void xc_drain(bool wait) {
+        if (!xu_thread.joinable()) return;
+        std::vector<XuJob> done;
+        {
+            std::unique_lock<std::mutex> lk(xu_mu);
+            if (wait) xu_idle.wait(lk, [&] { return xu_q.empty() && !xu_busy; });
+            done.swap(xu_done);
+        }
+        for (const XuJob & j : done) {
+            xc_pending[j.slot] = 0;
+            if (xc_owner[j.slot] == j.key) xc_slot_of[j.key] = j.slot;
         }
     }
+    size_t xu_backlog() { std::lock_guard<std::mutex> lk(xu_mu); return xu_q.size(); }
 
+    // after a forward pass: count the uses; the experts that were missing and are now hotter than
+    // the coldest cached ones take their slots
+    void cache_token(int B) {
+        if (xc_slots == 0) { tok_keys.clear(); return; }
+        xc_drain(false);
+        fast_age(B);
+        for (int key : tok_keys) { xc_count[key] += 1.0f; xc_fast[key] += xc_inc; }
+        std::sort(tok_keys.begin(), tok_keys.end());
+        tok_keys.erase(std::unique(tok_keys.begin(), tok_keys.end()), tok_keys.end());
+        static thread_local std::vector<int> cand, vict;
+        cand.clear();
+        for (int key : tok_keys) if (xc_slot_of[key] == -1) cand.push_back(key);
+        tok_keys.clear();
+        if (cand.empty() || lent || xu_backlog() > 256) return;
+        std::sort(cand.begin(), cand.end(), [&](int a, int b) { return xc_fast[a] > xc_fast[b]; });
+        int budget = xc_budget + B / 2;
+        bool have_vict = false; size_t vi = 0;
+        for (int key : cand) {
+            if (budget-- <= 0) break;
+            if (xc_filled < xc_slots) { xc_enqueue(key, xc_filled++); continue; }
+            if (!have_vict) {                  // the coldest slots, coldest first
+                vict.clear();
+                for (int sl = 0; sl < xc_slots; ++sl) if (!xc_pending[sl] && xc_owner[sl] >= 0) vict.push_back(sl);
+                const size_t n = std::min(vict.size(), (size_t) budget + 1);
+                std::partial_sort(vict.begin(), vict.begin() + n, vict.end(), [&](int a, int b) { return xc_fast[xc_owner[a]] < xc_fast[xc_owner[b]]; });
+                vict.resize(n); have_vict = true;
+            }
+            if (vi >= vict.size() || xc_fast[key] <= xc_thr * xc_fast[xc_owner[vict[vi]]] + xc_add * xc_inc) break;
+            xc_enqueue(key, vict[vi++]);
+        }
+    }
+    // after a prompt, or when slots became free: the hottest experts that are not cached take the
+    // free slots and replace colder cached ones (in the background)
+    void xc_rerank() {
+        if (xc_slots == 0) return;
+        xc_drain(true);
+        std::vector<int> in, out;
+        for (int k = 0; k < (int) xc_fast.size(); ++k) if (xc_slot_of[k] < 0 && xc_fast[k] > 0.0f) out.push_back(k);
+        for (int sl = 0; sl < xc_filled; ++sl) in.push_back(sl);
+        std::sort(out.begin(), out.end(), [&](int a, int b) { return xc_fast[a] > xc_fast[b]; });
+        std::sort(in.begin(), in.end(), [&](int a, int b) { return xc_fast[xc_owner[a]] < xc_fast[xc_owner[b]]; });
+        size_t vi = 0;
+        for (int key : out) {
+            if (xc_filled < xc_slots) { xc_enqueue(key, xc_filled++); continue; }
+            if (vi >= in.size() || xc_fast[key] <= xc_thr * xc_fast[xc_owner[in[vi]]] + xc_add * xc_inc) break;
+            xc_enqueue(key, in[vi++]);
+        }
+    }
+    void age_counts(uint64_t n) {
+        const uint64_t before = aged_tokens;
+        aged_tokens += n;
+        for (uint64_t h = (aged_tokens >> 11) - (before >> 11); h > 0; --h) for (float & c : xc_count) c *= 0.5f;
+    }
     void load_hot_file() {
         FILE * f = fopen(opt.hot_file.c_str(), "rb");
         if (!f) return;
@@ -651,6 +905,10 @@ struct Engine::Impl : Scratch {
             if (xc_filled < xc_slots && xc_slot_of[r.key] < 0) upload_expert((int) r.key, xc_filled++);
         }
         fclose(f);
+        // a faint start for the short-lived counts: the list's order, worth at most two uses
+        float top = 0.0f;
+        for (float c : xc_count) top = std::max(top, c);
+        if (top > 0) for (size_t k = 0; k < xc_count.size(); ++k) xc_fast[k] = 2.0f * xc_inc * xc_count[k] / top;
         fprintf(stderr, "expert cache: preloaded %d experts in %.1f s\n", xc_filled, (now_ms() - t0) / 1000);
     }
 
@@ -696,6 +954,7 @@ struct Engine::Impl : Scratch {
     size_t g_w_cap = 0, g_x_cap = 0;
     float * g_ihs = nullptr, * g_alpha2 = nullptr;   // indexer: head products, scale
     size_t g_ihs_cap = 0;
+    float * g_ihs_w = nullptr; size_t g_ihs_w_cap = 0;
     int gemm_min_b = getenv("NC_GEMM_MIN_B") ? atoi(getenv("NC_GEMM_MIN_B")) : 16;   // 0 turns it off
 
     void gemm_init(size_t w_cap, size_t x_cap) {
@@ -706,7 +965,8 @@ struct Engine::Impl : Scratch {
         g_w = dalloc<__half>(w_cap); g_x = dalloc<__half>(x_cap);
         g_amax = dalloc<unsigned>(1); g_alpha = dalloc<float>(1); g_zero = dalloc<float>(1);
         g_alpha2 = dalloc<float>(1);
-        g_ihs_cap = std::max<size_t>((size_t) 4 << 20, (size_t) 32 * 4 * opt.n_ctx);
+        // head products of the indexer: a few queries here, a large block for the wide prefill in its arena
+        g_ihs_cap = std::max<size_t>((size_t) 4 << 20, (size_t) 8 * idx_heads * opt.n_ctx);
         g_ihs = dalloc<float>(g_ihs_cap);
     }
     static int kind_of(const Mat & m) { return m.type == T_FP8 ? 0 : m.type == T_BF16 ? 1 : 2; }
@@ -800,6 +1060,7 @@ struct Engine::Impl : Scratch {
             k_q8_store<<<B, idx_dim>>>(tik, l.qik, l.sik, pos0, idx_dim);
         }
         const KVStore ck{l.cache_k, l.qk, l.sk}, cv{l.cache_v, l.qv, l.sv}, cik{l.cache_ik, l.qik, l.sik};
+        prof("attn proj");
 
         const bool sparse = n_max > top_k;
         bool idx_gemm = false;
@@ -819,8 +1080,8 @@ struct Engine::Impl : Scratch {
             }
             prof("attn proj");
         }
-        for (int c0 = 0; c0 < B; c0 += Bset) {         // the per-query buffers hold Bset queries
-            const int Bc = std::min(Bset, B - c0), p0 = pos0 + c0;
+        for (int c0 = 0; c0 < B; c0 += att_cap) {      // the per-query buffers hold att_cap queries
+            const int Bc = std::min(att_cap, B - c0), p0 = pos0 + c0;
             const int * idx = nullptr;
             int m_max = p0 + Bc;
             if (sparse) {
@@ -828,14 +1089,16 @@ struct Engine::Impl : Scratch {
                 if (idx_gemm) {
                     // head products as matrix products over all keys, a few queries at a time
                     const int n_keys = p0 + Bc;
-                    const int sub = (int) std::max<size_t>(1, std::min<size_t>(Bc, g_ihs_cap / ((size_t) idx_heads * n_keys)));
+                    float * const ihs = lent && g_ihs_w ? g_ihs_w : g_ihs;
+                    const size_t ihs_cap = lent && g_ihs_w ? g_ihs_w_cap : g_ihs_cap;
+                    const int sub = (int) std::max<size_t>(1, std::min<size_t>(Bc, ihs_cap / ((size_t) idx_heads * n_keys)));
                     for (int s0 = 0; s0 < Bc; s0 += sub) {
                         const int Bs = std::min(sub, Bc - s0), nk = p0 + s0 + Bs;
                         const cublasStatus_t st = cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, nk, Bs * idx_heads, idx_dim, g_alpha2,
                             g_w, CUDA_R_16F, idx_dim, g_x + (size_t) (c0 + s0) * idx_heads * idx_dim, CUDA_R_16F, idx_dim,
-                            g_zero, g_ihs, CUDA_R_32F, nk, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                            g_zero, ihs, CUDA_R_32F, nk, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                         if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasGemmEx (indexer) failed: " + std::to_string((int) st));
-                        k_indexer_combine<<<dim3((nk + 255) / 256, Bs), 256>>>(g_ihs, nk, wc + (size_t) s0 * idx_heads,
+                        k_indexer_combine<<<dim3((nk + 255) / 256, Bs), 256>>>(ihs, nk, wc + (size_t) s0 * idx_heads,
                             iscore + (size_t) s0 * opt.n_ctx, opt.n_ctx, p0 + s0, idx_heads);
                     }
                 } else
@@ -918,7 +1181,7 @@ struct Engine::Impl : Scratch {
                 used_keys.push_back(key);
                 int slot = xc_slots ? xc_slot_of[key] : -1;
                 if (slot < 0 && fake_hits) slot = key % xc_slots;   // benchmark only: wrong weights, right cost
-                if (slot >= 0) hits.push_back({slot, t, w});
+                if (slot >= 0) hits.push_back({phys(slot), t, w});
                 else miss.push_back({e, t, w});
             }
         }
@@ -1144,6 +1407,8 @@ struct Engine::Impl : Scratch {
         for (int k = 1; k < K; ++k) w_streams[k] = dalloc<float>((size_t) Bcap * E * S);
         const size_t wide = std::max(gC + gH * gV + gH + gH * gR, 12288);
         g_x_wide_cap = (size_t) Bcap * wide; g_x_wide = dalloc<__half>(g_x_wide_cap);
+        g_ihs_w_cap = std::max<size_t>((size_t) 4 << 20, (size_t) 32 * idx_heads * opt.n_ctx);
+        g_ihs_w = dalloc<float>(g_ihs_w_cap);
         const size_t Pt = (size_t) w_cap * n_used;
         t_pairs_cap = (int) Pt;
         t_wave_pairs = (int) std::min<size_t>(Pt, 8192);
@@ -1224,9 +1489,13 @@ struct Engine::Impl : Scratch {
         int ord[512], n_ord = 0, off[512];
         for (int e = 0; e < n_expert; ++e) {
             on_cpu[e] = cnt[e] > 0 && cnt[e] <= t_cpu_max && !(xc_slots && xc_slot_of[il * n_expert + e] >= 0);
-            // use counts steer the cache for generation: a prompt counts like a few generated tokens,
-            // however long it is (and does not age the counts, see forward_wide)
-            if (cnt[e] && !xc_count.empty()) xc_count[il * n_expert + e] += 16.0f * (float) cnt[e] / (float) B;
+            // use counts steer the cache for generation: a prompt counts like at most prompt_span
+            // generated tokens, however long it is (decode() ages the counts to match)
+            if (cnt[e] && !xc_count.empty()) {
+                xc_count[il * n_expert + e] += prompt_w * (float) cnt[e];
+                xc_fast[il * n_expert + e] += prompt_fw * (float) cnt[e] * xc_inc;
+            }
+            if (cnt[e] && trace_f) { const int32_t r[3] = {B, il * n_expert + e, cnt[e]}; fwrite(r, 4, 3, trace_f); }   // record: B, key, tokens
             off[e] = -1;
         }
         for (int pass = 0; pass < 2; ++pass)
@@ -1278,7 +1547,7 @@ struct Engine::Impl : Scratch {
                 const int e = ord[oi];
                 const int take = std::min(cnt[e] - done, t_wave_pairs - w.pairs);
                 const int slot = xc_slots ? xc_slot_of[il * n_expert + e] : -1;
-                if (slot >= 0) { w.src[w.n_seg] = slot; hits += take; }
+                if (slot >= 0) { w.src[w.n_seg] = phys(slot); hits += take; }
                 else { w.src[w.n_seg] = -1 - j.n; j.e[j.n++] = e; }
                 w.segs[w.n_seg++] = {take};
                 w.pairs += take; done += take;
@@ -1354,7 +1623,11 @@ struct Engine::Impl : Scratch {
         prof("moe cpu exp");
         CU(cudaMemcpy(d_miss, h_lat, (size_t) B * n_lat * sizeof(float), cudaMemcpyHostToDevice));
         k_exp_combine<<<dim3(nb(n_lat), B), 256>>>(lat_out, d_miss, exp_o, d_ctl + 2 * P, n_used, n_lat);
-        cache_maintain(used_keys);
+        if (trace_f) {                         // record: -B, n, keys (one MoE layer of B tokens)
+            const int32_t hd[2] = {-B, (int32_t) used_keys.size()};
+            fwrite(hd, 4, 2, trace_f); fwrite(used_keys.data(), 4, used_keys.size(), trace_f);
+        }
+        tok_keys.insert(tok_keys.end(), used_keys.begin(), used_keys.end());
 
         k_rms_norm<<<B, 256>>>(lat_out, l.routed_norm, lat_n, n_lat, rms_eps);
         mm(l.latent_up, lat_n, n_lat, upd, E, B);
@@ -1467,7 +1740,6 @@ struct Engine::Impl : Scratch {
             // Catching up only has to bring the layer's attention cache up to date; the experts
             // matter for the logits of the last token alone.
             if (logits && i + B == n) {
-                xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
                 const auto job = moe_front(l, B);
                 moe_back(l, B, job());
             }
@@ -1475,8 +1747,11 @@ struct Engine::Impl : Scratch {
             if (logits && i + B == n) {
                 k_add<<<nb(E), 256>>>(res + (size_t) (B - 1) * E, upd + (size_t) (B - 1) * E, E);
                 k_rms_norm<<<1, 1024>>>(res + (size_t) (B - 1) * E, l.shared_head_norm, cur, E, rms_eps);
-                mm(out_head, cur, E, logits_d, V, 1);
-                CU(cudaMemcpy(logits, logits_d, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost));
+                // a guess only needs the likely tokens: the head's first rows (the tokenizer's
+                // earliest merges, the frequent tokens)
+                Mat hd = out_head; hd.rows = draft_v;
+                mm(hd, cur, E, logits_d, V, 1);
+                CU(cudaMemcpy(logits, logits_d, (size_t) draft_v * sizeof(float), cudaMemcpyDeviceToHost));
             }
         }
         prof("mtp");
@@ -1499,7 +1774,7 @@ struct Engine::Impl : Scratch {
         mtp_logits.resize(V);
         mtp_run(mtp_toks.data(), (int) mtp_toks.size(), mtp_logits.data());
         mtp_ahead = next;
-        return (int32_t) (std::max_element(mtp_logits.begin(), mtp_logits.end()) - mtp_logits.begin());
+        return (int32_t) (std::max_element(mtp_logits.begin(), mtp_logits.begin() + draft_v) - mtp_logits.begin());
     }
     void decode_spec(int32_t next, int32_t guess, float * l_next, float * l_guess) {
         const int32_t pair[2] = {next, guess};
@@ -1604,9 +1879,9 @@ struct Engine::Impl : Scratch {
     }
     void forward(const int32_t * tokens, int B, float * logits_last, float * logits_all) {
         if (n_pos + B > opt.n_ctx) throw std::runtime_error("context full");
+        if (kv_elastic && n_pos + B + 1 > kv_cap) kv_resize(kv_level(n_pos + B + 1), std::max(n_pos, mtp_pos) + 1);
         const double t_start = now_ms();
         const double e0 = tm.expert_ms;
-        xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
         const bool turbo = turbo_min && B >= turbo_min && !dump;
         if (turbo) { forward_wide(tokens, B, logits_last, logits_all); return; }
         unlend();
@@ -1684,15 +1959,21 @@ struct Engine::Impl : Scratch {
         hist.insert(hist.end(), tokens, tokens + B);
         n_pos += B;
         tm.tokens += B;
-        const uint64_t before = aged_tokens;
-        aged_tokens += B;
-        if ((before >> 11) != (aged_tokens >> 11)) for (float & c : xc_count) c *= 0.5f;   // age the use counts
+        age_counts(B);
+        cache_token(B);                    // the GPU is idle here: uploads may start
         tm.dense_ms += (now_ms() - t_start) - (tm.expert_ms - e0);
     }
 
     // logits_last: [V] of the final token; logits_all: [n][V]
     void decode(const int32_t * tokens, int n, float * logits_last, float * logits_all) {
         const int small = has_other ? 2 * Bset : Bset;      // the pipelined batch
+        // room for the whole prompt at once; a conversation that is much shorter than the last one gives memory back
+        if (kv_elastic) kv_resize(kv_level(n_pos + n + 1), std::max(n_pos, mtp_pos) + 1);
+        prompt_w = n > prompt_span ? (float) prompt_span / (float) n : 1.0f;
+        prompt_fw = n > prompt_fspan ? (float) prompt_fspan / (float) n : 1.0f;
+        int n_wide_tok = 0;
+        // a long prompt is fresh evidence of what the answer will use: older uses fade first
+        if (turbo_min && n >= turbo_min) fast_age(std::min(n, prompt_fspan));
         for (int i = 0, B; i < n; i += B) {
             const int rem = n - i;
             if (turbo_min && rem >= turbo_min) {
@@ -1700,10 +1981,14 @@ struct Engine::Impl : Scratch {
                 if (rem - B > 0 && rem - B < turbo_min) B = rem - turbo_min;   // no small rest for the slow path
             } else B = std::min(small, rem);
             const bool last = i + B == n;
+            if (turbo_min && B >= turbo_min) n_wide_tok += B;
             forward(tokens + i, B, last ? logits_last : nullptr, logits_all ? logits_all + (size_t) i * V : nullptr);
             if (B > 1) mtp_catch_up();     // prefill; single tokens are caught up by the next draft()
         }
+        const bool refill = lent && xc_all;
         unlend();                          // the prompt is read: the arena holds experts again
+        if (n_wide_tok && !refill) xc_rerank();
+        if (n_wide_tok) age_counts((uint64_t) (prompt_w * n_wide_tok));   // the long memory ages as if the prompt had been (at most) prompt_span generated tokens
     }
 
     // The recurrent state at one position (the attention caches are positional and need no copy).
