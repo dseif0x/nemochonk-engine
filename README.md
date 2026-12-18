@@ -129,7 +129,7 @@ directory of the hot file writable for it.
   after the next start. Without it the first few hundred tokens run slower.
 - Options: `--ctx N` (each 1,000 tokens of context cost 20 MB of VRAM, taken
   from the expert cache), `--batch N`, `--threads N`, `--alias name`,
-  `--api-key k` (or `NC_API_KEY`), `--reasoning-effort low|high|max` (default for
+  `--api-key k` (or `NC_API_KEY`, or `--api-key-file f`: first line of the file), `--reasoning-effort low|high|max` (default for
   requests that do not say), `--expert-cache-mb N`, `--no-spec` (no speculative decoding), `--bf16`.
 - `timings.draft_n` and `timings.draft_n_accepted` in the response count the guesses.
 

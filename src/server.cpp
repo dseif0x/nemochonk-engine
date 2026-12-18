@@ -5,6 +5,7 @@
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 
+#include <fstream>
 #include <httplib.h>
 
 #include <chrono>
@@ -260,6 +261,12 @@ int main(int argc, char ** argv) {
         else if (a == "--hot-file") opt.hot_file = next();
         else if (a == "--alias") alias = next();
         else if (a == "--api-key") api_key = next();
+        else if (a == "--api-key-file") {
+            std::ifstream f(next());
+            if (!f || !std::getline(f, api_key)) { fprintf(stderr, "cannot read the API key file\n"); return 1; }
+            while (!api_key.empty() && (api_key.back() == '\r' || api_key.back() == ' ')) api_key.pop_back();
+            if (api_key.empty()) { fprintf(stderr, "the API key file is empty\n"); return 1; }
+        }
         else if (a == "--reasoning-effort") default_effort = next();
         else if (a == "--bf16") opt.fp8 = false;
         else if (a == "--no-spec") spec = false;
@@ -269,7 +276,7 @@ int main(int argc, char ** argv) {
     if (const char * k = getenv("NC_API_KEY")) if (api_key.empty()) api_key = k;
     if (opt.model_path.empty()) {
         fprintf(stderr, "usage: nc-server -m model.gguf [--host H] [--port N] [--ctx N] [--batch N] [--threads N]\n"
-                        "                 [--hot-file f] [--expert-cache-mb N] [--alias name] [--api-key k]\n"
+                        "                 [--hot-file f] [--expert-cache-mb N] [--alias name] [--api-key k | --api-key-file f]\n"
                         "                 [--reasoning-effort low|high|max] [--no-spec] [--bf16]\n");
         return 1;
     }
