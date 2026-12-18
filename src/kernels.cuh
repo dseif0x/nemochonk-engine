@@ -433,6 +433,68 @@ __global__ void k_gdp_step(float * __restrict__ state, const float * __restrict_
     for (int i = 0; i < W; ++i) Mp[i] = m[i];
 }
 
+// The same in three kernels for long batches. Only the state update is sequential, so the
+// rest moves out of it: k_gdp_prep normalizes k and q and applies the scalar functions for
+// all tokens at once, k_gdp_chain walks the tokens without any barrier (a row of the state
+// only needs its own 16 lanes), k_gdp_norm normalizes the outputs.
+__global__ void k_gdp_prep(float * __restrict__ mixed, int C, float * __restrict__ alpha, float * __restrict__ beta,
+                           const float * __restrict__ dt_b, const float * __restrict__ a, int H, int D, int R) {
+    __shared__ float sh[32];
+    const int vi = blockIdx.x, tok = blockIdx.y;          // vi < R * H: k vectors, then the q vectors
+    const int h = vi % H, r = vi / H;
+    float * vec = mixed + (size_t) tok * C + (r < R ? (size_t) H * D + (size_t) vi * D : (size_t) h * D);
+    const float kv = vec[threadIdx.x];
+    const float kn = rsqrtf(block_sum(kv * kv, sh) + 1e-6f);
+    vec[threadIdx.x] = kv * kn;
+    if (threadIdx.x == 0) {
+        if (r < R) beta[tok * H * R + vi] = sigmoidf(beta[tok * H * R + vi]);
+        else alpha[tok * H + h] = __expf(softplusf(alpha[tok * H + h] + dt_b[h]) * a[h]);
+    }
+}
+__global__ void k_gdp_chain(float * __restrict__ state, const float * __restrict__ mixed, int C,
+                            const float * __restrict__ decay, const float * __restrict__ beta,
+                            const float * __restrict__ gate, float * __restrict__ out,
+                            int H, int D, int V, int R, int B) {
+    enum { L = 16, W = 8 };
+    const int h = blockIdx.x;
+    const int row = threadIdx.x / L, ln = threadIdx.x % L;
+    const int c0 = ln * W;
+    float * Mp = state + ((size_t) h * V + row) * D + c0;
+    float m[W];
+    for (int i = 0; i < W; ++i) m[i] = Mp[i];
+    const float rd = rsqrtf((float) D);
+    for (int tok = 0; tok < B; ++tok) {
+        const float * mx = mixed + (size_t) tok * C;
+        const float * k = mx + (size_t) H * D + (size_t) h * D + c0;
+        const float * v = mx + (size_t) H * D * (1 + R) + (size_t) h * V + row;
+        const float * bt = beta + (size_t) tok * H * R + h;
+        const float dc = decay[tok * H + h];
+        for (int i = 0; i < W; ++i) m[i] *= dc;
+        for (int r = 0; r < R; ++r) {
+            float kk[W];
+            float sum = 0.0f;
+            for (int i = 0; i < W; ++i) { kk[i] = k[(size_t) r * H * D + i]; sum += m[i] * kk[i]; }
+            sum = half_warp_sum(sum);
+            const float d = (v[(size_t) r * H * V] - sum) * bt[r * H];
+            for (int i = 0; i < W; ++i) m[i] += d * kk[i];
+        }
+        const float * q = mx + (size_t) h * D + c0;
+        float sum = 0.0f;
+        for (int i = 0; i < W; ++i) sum += m[i] * q[i];
+        sum = half_warp_sum(sum);
+        if (ln == 0) out[(size_t) tok * H * V + h * V + row] = sum * rd * silu(gate[(size_t) tok * H * V + h * V + row]);
+    }
+    for (int i = 0; i < W; ++i) Mp[i] = m[i];
+}
+__global__ void k_gdp_norm(float * __restrict__ out, const float * __restrict__ norm_w, int H, int V, float rms_eps) {
+    __shared__ float sh[32];
+    const int h = blockIdx.x, tok = blockIdx.y;
+    float * o = out + (size_t) tok * H * V + h * V;
+    const float x = o[threadIdx.x];
+    const float tot = block_sum(x * x, sh);
+    o[threadIdx.x] = x * rsqrtf(tot / V + rms_eps) * norm_w[h * V + threadIdx.x];
+}
+
 // ---------------------------------------------------------------- attention
 // KVStore cache storage. Either fp32 (f), or 8 bits per value (q) in blocks of 32 with one fp16
 // scale per block (s), the layout llama.cpp calls q8_0: value = q * scale.

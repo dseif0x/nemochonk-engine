@@ -640,6 +640,11 @@ struct Engine::Impl : Scratch {
         mm(l.beta, cur, E, beta, gH * gR, B);
         prof("gdp proj");
         k_gdp_conv<<<nb(gC), 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK, B, save_mid ? l.sp_conv : nullptr);
+        if (B >= 16 && !save_mid) {
+            k_gdp_prep<<<dim3(gH * (gR + 1), B), gD>>>(mixed, gC, alpha, beta, l.dt_b, l.ssm_a, gH, gD, gR);
+            k_gdp_chain<<<gH, 1024>>>(l.state, mixed, gC, alpha, beta, gate, gout, gH, gD, gV, gR, B);
+            k_gdp_norm<<<dim3(gH, B), gV>>>(gout, l.ssm_norm, gH, gV, rms_eps);
+        } else
         k_gdp_step<<<gH, 1024>>>(l.state, mixed, gC, alpha, beta, l.dt_b, l.ssm_a, gate, l.ssm_norm, gout,
                                gH, gD, gV, gR, rms_eps, B, save_mid ? l.sp_state : nullptr);
         prof("gdp step");
