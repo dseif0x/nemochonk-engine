@@ -33,6 +33,8 @@ int main(int argc, char ** argv) {
             fclose(f);
         }
         else if (a == "--expert-cache-mb") opt.expert_cache_mb = atoi(next().c_str());
+        else if (a == "--bf16") opt.fp8 = false;
+        else if (a == "--bf16-head") opt.fp8_head = false;
         else if (a == "--hot-file") opt.hot_file = next();
         else if (a == "--gen") n_gen = atoi(next().c_str());
         else if (a == "--dump-logits") dump_logits = next();
@@ -41,7 +43,7 @@ int main(int argc, char ** argv) {
     }
     if (opt.model_path.empty() || tokens_arg.empty()) {
         fprintf(stderr, "usage: nc-run -m model.gguf --tokens 1,2,3 [--gen N] [--ctx N] [--threads N]\n"
-                        "              [--tokens-file f] [--expert-cache-mb N] [--hot-file f]\n"
+                        "              [--tokens-file f] [--expert-cache-mb N] [--hot-file f] [--bf16] [--bf16-head]\n"
                         "              [--dump-logits file] [--dump-layers file]\n");
         return 1;
     }

@@ -28,6 +28,7 @@ double now_ms() {
 
 struct Mat {            // dense weight on the device, y = W x with W [rows][cols]
     void * p = nullptr;
+    uint8_t * ex = nullptr;   // FP8: block exponents
     uint32_t type = 0;
     int rows = 0, cols = 0;
 };
@@ -150,6 +151,20 @@ struct Engine::Impl {
         CU(cudaMemcpy(d, t.data, t.nbytes, cudaMemcpyHostToDevice));
         return d;
     }
+    Mat mat(const std::string & name, bool fp8) {
+        const Tensor & t = gg.tensor(name);
+        if (!fp8 || t.type != T_BF16 || t.ne[0] % 32) return mat(name);
+        Mat m;
+        m.type = T_FP8; m.cols = (int) t.ne[0]; m.rows = (int) t.ne[1];
+        const size_t n = t.nelem();
+        void * tmp; CU(cudaMalloc(&tmp, t.nbytes));
+        CU(cudaMemcpy(tmp, t.data, t.nbytes, cudaMemcpyHostToDevice));
+        m.p = dalloc<uint8_t>(n); m.ex = dalloc<uint8_t>(n / 32);
+        k_bf16_to_fp8<<<(unsigned) ((n / 32 + 255) / 256), 256>>>((const uint16_t *) tmp, (uint8_t *) m.p, m.ex, n / 32);
+        CU(cudaDeviceSynchronize());
+        CU(cudaFree(tmp));
+        return m;
+    }
     Mat mat(const std::string & name) {
         const Tensor & t = gg.tensor(name);
         if (t.type != T_F32 && t.type != T_BF16) throw std::runtime_error("unsupported dense type: " + name);
@@ -204,14 +219,14 @@ struct Engine::Impl {
             l.hc_attn_read = fvec(b + "hc_attn_read.weight");
             l.hc_attn_write = fvec(b + "hc_attn_write.weight");
             l.hc_attn_mix = fvec(b + "hc_attn_mix.weight");
-            l.wq = mat(b + "attn_q.weight");
-            l.wk = mat(b + "attn_k.weight");
-            l.wv = mat(b + "attn_v.weight");
-            l.wo = mat(b + "attn_output.weight");
+            l.wq = mat(b + "attn_q.weight", opt.fp8);
+            l.wk = mat(b + "attn_k.weight", opt.fp8);
+            l.wv = mat(b + "attn_v.weight", opt.fp8);
+            l.wo = mat(b + "attn_output.weight", opt.fp8);
             if (l.recr) {
-                l.wg = mat(b + "attn_gate.weight");
-                l.alpha = mat(b + "ssm_alpha.weight");
-                l.beta = mat(b + "ssm_beta.weight");
+                l.wg = mat(b + "attn_gate.weight", opt.fp8);
+                l.alpha = mat(b + "ssm_alpha.weight", opt.fp8);
+                l.beta = mat(b + "ssm_beta.weight", opt.fp8);
                 // conv weights are stored [K][C] with K fastest: already [C][K]
                 l.conv_w = fvec(b + "ssm_conv1d.weight");
                 l.ssm_a = fvec(b + "ssm_a.weight");
@@ -220,9 +235,9 @@ struct Engine::Impl {
                 l.conv_state = dalloc<float>((size_t) gC * (gK - 1));
                 l.state = dalloc<float>((size_t) gH * gV * gD);
             } else {
-                l.idx_qb = mat(b + "indexer.attn_q_b.weight");
-                l.idx_k = mat(b + "indexer.attn_k.weight");
-                l.idx_proj = mat(b + "indexer.proj.weight");
+                l.idx_qb = mat(b + "indexer.attn_q_b.weight", opt.fp8);
+                l.idx_k = mat(b + "indexer.attn_k.weight", opt.fp8);
+                l.idx_proj = mat(b + "indexer.proj.weight", opt.fp8);
                 l.idx_q_norm = fvec(b + "indexer.q_norm.weight");
                 l.idx_q_norm_b = fvec(b + "indexer.q_norm.bias");
                 l.idx_k_norm = fvec(b + "indexer.k_norm.weight");
@@ -238,18 +253,18 @@ struct Engine::Impl {
                 l.hc_ffn_mix = fvec(b + "hc_ffn_mix.weight");
             }
             if (l.n_ff) {
-                l.ffn_up = mat(b + "ffn_up.weight");
-                l.ffn_down = mat(b + "ffn_down.weight");
+                l.ffn_up = mat(b + "ffn_up.weight", opt.fp8);
+                l.ffn_down = mat(b + "ffn_down.weight", opt.fp8);
             }
             if (l.n_ff_exp) {
                 l.hc_moe_read = fvec(b + "hc_moe_read.weight");
                 l.pre_exp_norm = fvec(b + "ffn_pre_exp_norm.weight");
                 l.routed_norm = fvec(b + "ffn_routed_norm.weight");
-                l.gate_inp = mat(b + "ffn_gate_inp.weight");
-                l.latent_down = mat(b + "ffn_latent_down.weight");
-                l.latent_up = mat(b + "ffn_latent_up.weight");
-                l.up_shexp = mat(b + "ffn_up_shexp.weight");
-                l.down_shexp = mat(b + "ffn_down_shexp.weight");
+                l.gate_inp = mat(b + "ffn_gate_inp.weight", opt.fp8);
+                l.latent_down = mat(b + "ffn_latent_down.weight", opt.fp8);
+                l.latent_up = mat(b + "ffn_latent_up.weight", opt.fp8);
+                l.up_shexp = mat(b + "ffn_up_shexp.weight", opt.fp8);
+                l.down_shexp = mat(b + "ffn_down_shexp.weight", opt.fp8);
                 const Tensor & up = gg.tensor(b + "ffn_up_exps.weight");
                 const Tensor & dn = gg.tensor(b + "ffn_down_exps.weight");
                 if (up.type != T_MXFP4 || dn.type != T_MXFP4 || (int) up.ne[0] != n_lat ||
@@ -261,7 +276,7 @@ struct Engine::Impl {
                 l.exp_probs_b = (const float *) pb.data;
             }
         }
-        out_head = mat("output.weight");
+        out_head = mat("output.weight", opt.fp8 && opt.fp8_head);
         output_norm = fvec("output_norm.weight");
         hc_head_read = fvec("hc_head_read.weight");
         const Tensor & te = gg.tensor("token_embd.weight");
@@ -399,7 +414,9 @@ struct Engine::Impl {
     // ---- kernel launch helpers
     void mv(const Mat & m, const float * x, float * y) {
         const int rpb = 8;
-        if (m.type == T_BF16) {
+        if (m.type == T_FP8) {
+            k_matvec_fp8<<<(m.rows + rpb - 1) / rpb, rpb * 32>>>((const uint8_t *) m.p, m.ex, x, y, m.rows, m.cols);
+        } else if (m.type == T_BF16) {
             k_matvec_bf16<<<(m.rows + rpb - 1) / rpb, rpb * 32>>>((const uint16_t *) m.p, x, y, m.rows, m.cols, ref_round);
         } else {
             k_matvec_f32<<<(m.rows + rpb - 1) / rpb, rpb * 32>>>((const float *) m.p, x, y, m.rows, m.cols);

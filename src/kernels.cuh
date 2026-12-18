@@ -301,6 +301,67 @@ __global__ void k_attn_out(const float * __restrict__ V, const int * __restrict_
 }
 
 
+// ---------------------------------------------------------------- FP8 dense weights
+// The format the model was trained for (QAT): FP8 E4M3 values with one power-of-two
+// scale (E8M0) per 32 weights of a row. Stored as bytes [rows][cols] plus exponents
+// [rows][cols/32]; weight = e4m3(byte) * 2^(exp-127).
+__device__ __forceinline__ float fp8_val(uint32_t b) {
+    const uint32_t em = b & 0x7fu;
+    uint32_t bits = em < 8u ? __float_as_uint((float) em * (1.0f / 512.0f)) : (em << 20) + (120u << 23);
+    return __uint_as_float(bits | ((b & 0x80u) << 24));
+}
+
+// Quantize bf16 rows to FP8 blocks. One thread per block of 32 weights.
+__global__ void k_bf16_to_fp8(const uint16_t * __restrict__ W, uint8_t * __restrict__ Q, uint8_t * __restrict__ ex,
+                              size_t n_blocks) {
+    const size_t b = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    const uint16_t * w = W + b * 32;
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(bf16_to_f32(w[i])));
+    int k = 0;
+    if (amax > 0.0f) {
+        frexpf(amax / 448.0f, &k);                  // amax/448 = m * 2^k, m in [0.5, 1)
+        if (ldexpf(amax, -(k - 1)) <= 448.0f) --k;  // exact powers of two
+    }
+    k = max(-126, min(127, k));
+    ex[b] = (uint8_t) (k + 127);
+    for (int i = 0; i < 32; ++i) {
+        const float f = bf16_to_f32(w[i]);
+        const float v = fminf(ldexpf(fabsf(f), -k), 448.0f);
+        uint32_t q;
+        if (v < 0.015625f) {                        // below 2^-6: subnormal, steps of 2^-9
+            q = (uint32_t) rintf(v * 512.0f);       // 8 becomes the smallest normal
+        } else {
+            const uint32_t bits = (__float_as_uint(v) + (1u << 19)) >> 20;   // 3 mantissa bits
+            q = bits - (120u << 3);
+        }
+        Q[b * 32 + i] = (uint8_t) (q | (f < 0.0f ? 0x80u : 0u));
+    }
+}
+
+__global__ void k_matvec_fp8(const uint8_t * __restrict__ W, const uint8_t * __restrict__ ex,
+                             const float * __restrict__ x, float * __restrict__ y, int rows, int cols) {
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    const int nblk = cols >> 5;
+    const uint32_t * w = (const uint32_t *) (W + (size_t) r * cols);
+    const uint8_t * e = ex + (size_t) r * nblk;
+    float acc = 0.0f;
+    for (int b = lane; b < nblk; b += 32) {
+        float a = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t v = w[b * 8 + i];
+            const float4 xv = *(const float4 *) (x + b * 32 + i * 4);
+            a += fp8_val(v) * xv.x + fp8_val(v >> 8) * xv.y + fp8_val(v >> 16) * xv.z + fp8_val(v >> 24) * xv.w;
+        }
+        acc += a * __uint_as_float((uint32_t) e[b] << 23);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[r] = acc;
+}
+
 // ---------------------------------------------------------------- routed experts, native MXFP4
 // The 4-bit weights stay 4-bit in VRAM. A cache slot holds one expert, repacked on upload so
 // that the nibbles are word-aligned (same size as in the GGUF):

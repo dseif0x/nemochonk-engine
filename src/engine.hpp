@@ -11,6 +11,8 @@ struct EngineOptions {
     int n_ctx = 8192;
     int n_threads = 8;
     int expert_cache_mb = -1;      // VRAM for hot experts; -1: whatever is free, 0: off
+    bool fp8 = true;               // dense weights as FP8 E4M3 blocks (the trained format) instead of BF16
+    bool fp8_head = true;          // also the output head
     std::string hot_file;          // expert usage, loaded at start (preload) and saved at exit
 };
 

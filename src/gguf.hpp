@@ -11,6 +11,7 @@ namespace nc {
 
 enum GgmlType : uint32_t {
     T_F32 = 0, T_F16 = 1, T_BF16 = 30, T_MXFP4 = 39,
+    T_FP8 = 1000,   // engine-internal: FP8 E4M3 blocks made at load time
 };
 
 struct Tensor {
