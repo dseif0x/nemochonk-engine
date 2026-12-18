@@ -108,6 +108,7 @@ struct Scratch {
     std::vector<int> used_keys;
     // the batch
     int nB = 0;                                // tokens
+    int set_cap = 0;                           // tokens the buffers hold
     int pos0 = 0;                              // position of the first token
     std::future<double> cpu_job;               // CPU experts of the current MoE layer
     int cpu_layer = -1;
@@ -216,7 +217,19 @@ struct Engine::Impl : Scratch {
         }
     }
 
+    // The buffers of the wide prefill come out of the tail of the expert cache: while no long
+    // prompt is being read, that memory holds experts (see lend / unlend).
+    uint8_t * arena = nullptr;
+    size_t arena_size = 0, arena_used = 0;
+    int arena_mode = 0;                        // 0: own allocations, 1: only add up the sizes, 2: from the arena
     template <typename T> T * dalloc(size_t n) {
+        if (arena_mode) {
+            const size_t b = (n * sizeof(T) + 255) & ~(size_t) 255;
+            T * r = arena_mode == 2 ? (T *) (arena + arena_used) : nullptr;
+            arena_used += b;
+            if (arena_mode == 2 && arena_used > arena_size) throw std::runtime_error("prefill arena too small");
+            return r;
+        }
         void * p; CU(cudaMalloc(&p, n * sizeof(T)));
         CU(cudaMemset(p, 0, n * sizeof(T)));
         dev_bytes += n * sizeof(T);
@@ -224,6 +237,7 @@ struct Engine::Impl : Scratch {
         return (T *) p;
     }
     template <typename T> T * pinned(size_t n) {
+        if (arena_mode == 1) return nullptr;
         void * p; CU(cudaMallocHost(&p, n * sizeof(T))); return (T *) p;
     }
 
@@ -442,21 +456,22 @@ struct Engine::Impl : Scratch {
             if (xc_nff && xc_nff != l.n_ff_exp) throw std::runtime_error("expert sizes differ between layers");
             xc_nff = l.n_ff_exp;
         }
-        alloc_scratch(*this, Bcap);
-        if (has_other) alloc_scratch(other, Bset);
-        {
-            const size_t wide = std::max(gC + gH * gV + gH + gH * gR, 12288);
-            gemm_init(wide * E, (size_t) Bcap * wide);
-            if (cub) {   // one call now, so that cuBLAS takes its workspace before the expert cache takes the rest
-                const float one = 1.0f;
-                CU(cudaMemcpy(g_alpha, &one, sizeof(float), cudaMemcpyHostToDevice));
-                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, (int) wide, Bcap, E, g_alpha, g_w, CUDA_R_16F, E, g_x, CUDA_R_16F, E,
-                             g_zero, big, CUDA_R_32F, (int) wide, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, E, Bcap, (int) wide, g_alpha, g_w, CUDA_R_16F, (int) wide, g_x, CUDA_R_16F, (int) wide,
-                             g_zero, big, CUDA_R_32F, E, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                CU(cudaDeviceSynchronize());
-            }
-            if (turbo_min) turbo_init();
+        alloc_scratch(*this, Bset, Bset);
+        if (has_other) alloc_scratch(other, Bset, Bset);
+        const size_t wide = std::max(gC + gH * gV + gH + gH * gR, 12288);
+        gemm_init(wide * E, (size_t) Bset * wide);
+        if (cub) {   // one call now, so that cuBLAS takes its workspace before the expert cache takes the rest
+            const float one = 1.0f;
+            CU(cudaMemcpy(g_alpha, &one, sizeof(float), cudaMemcpyHostToDevice));
+            void * tx, * ty;
+            CU(cudaMalloc(&tx, (size_t) Bcap * wide * sizeof(__half))); CU(cudaMalloc(&ty, (size_t) Bcap * wide * sizeof(float)));
+            CU(cudaMemset(tx, 0, (size_t) Bcap * wide * sizeof(__half)));
+            cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, (int) wide, Bcap, E, g_alpha, g_w, CUDA_R_16F, E, tx, CUDA_R_16F, E,
+                         g_zero, ty, CUDA_R_32F, (int) wide, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, E, Bcap, (int) wide, g_alpha, g_w, CUDA_R_16F, (int) wide, tx, CUDA_R_16F, (int) wide,
+                         g_zero, ty, CUDA_R_32F, E, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            CU(cudaDeviceSynchronize());
+            CU(cudaFree(tx)); CU(cudaFree(ty));
         }
         logits_d = dalloc<float>((size_t) head_B * V);
         hbuf = dalloc<float>((size_t) (Bmax + 2) * E);
@@ -464,11 +479,25 @@ struct Engine::Impl : Scratch {
         CU(cudaDeviceSynchronize());
         fprintf(stderr, "nemochonk: %d layers, %.2f GiB on the GPU, loaded in %.1f s\n",
                 n_layer, dev_bytes / 1073741824.0, (now_ms() - t0) / 1000.0);
-        init_expert_cache();
+        size_t need = 0;
+        if (turbo_min) {                       // how much the wide prefill needs
+            arena_mode = 1; arena_used = 0;
+            wide_alloc();
+            need = arena_used; arena_mode = 0;
+        }
+        init_expert_cache(need);
+        if (turbo_min) {
+            arena_mode = 2; arena_used = 0;
+            wide_alloc();
+            arena_mode = 0;
+            turbo_start();
+        }
+        if (xc_slots > 0 && !opt.hot_file.empty()) load_hot_file();
     }
 
-    void alloc_scratch(Scratch & s, int cap) {
-        const size_t B = cap;
+    void alloc_scratch(Scratch & s, int cap, int moe_cap) {   // moe_cap: tokens of one expert pass
+        s.set_cap = cap;
+        const size_t B = cap, N = moe_cap;
         const size_t C = Bset;                     // attention runs in chunks of Bset queries
         const size_t wide = std::max(gC + gH * gV + gH + gH * gR, 12288);
         s.streams = dalloc<float>(B * E * S);
@@ -483,18 +512,48 @@ struct Engine::Impl : Scratch {
         s.iq = dalloc<float>(B * idx_heads * idx_dim); s.iqn = dalloc<float>(B * E); s.iw = dalloc<float>(B * idx_heads);
         s.iscore = dalloc<float>(C * opt.n_ctx);
         s.att_idx = dalloc<int>(C * top_k); s.att_m = dalloc<int>(C);
-        s.moe_logits = dalloc<float>(B * (n_expert + n_lat));
-        s.lat_out = dalloc<float>(B * n_lat); s.lat_n = dalloc<float>(B * n_lat); s.d_miss = dalloc<float>(B * n_lat);
+        s.moe_logits = dalloc<float>(N * (n_expert + n_lat));
+        s.lat_out = dalloc<float>(N * n_lat); s.lat_n = dalloc<float>(B * n_lat); s.d_miss = dalloc<float>(N * n_lat);
         s.sh_h = dalloc<float>(B * 4096); s.sh_o = dalloc<float>(B * E);
         s.emb_d = dalloc<float>(B * E);
-        s.h_moe = pinned<float>(B * (n_expert + n_lat)); s.h_lat = pinned<float>(B * n_lat);
+        s.h_moe = pinned<float>(N * (n_expert + n_lat)); s.h_lat = pinned<float>(N * n_lat);
         s.h_emb = pinned<float>(B * E);
         s.h_ctl = pinned<int>(5 * (size_t) P); s.d_ctl = dalloc<int>(5 * (size_t) P);
         s.exp_h = dalloc<float>((size_t) P * xc_nff); s.exp_o = dalloc<float>((size_t) P * n_lat);
     }
 
     // ---- GPU expert cache
-    void init_expert_cache() {
+    int xc_fixed = 0;                          // slots that always hold experts; the rest is the prefill arena
+    bool lent = false;                         // the arena is in use by a prefill
+    std::vector<int> lent_keys;                // the experts that were in it
+    void lend() {
+        if (lent || xc_slots == xc_fixed) { lent = true; return; }
+        CU(cudaDeviceSynchronize());
+        lent_keys.clear();
+        for (int sl = xc_fixed; sl < xc_slots; ++sl) {
+            if (xc_owner[sl] < 0) continue;
+            lent_keys.push_back(xc_owner[sl]);
+            xc_slot_of[xc_owner[sl]] = -1; xc_owner[sl] = -1;
+        }
+        xc_all = xc_slots; xc_slots = xc_fixed; xc_filled = std::min(xc_filled, xc_slots);
+        lent = true;
+    }
+    int xc_all = 0;
+    void unlend() {
+        if (!lent) return;
+        lent = false;
+        if (xc_all == 0) return;
+        CU(cudaDeviceSynchronize());
+        xc_slots = xc_all; xc_all = 0;
+        // back in: the hottest of the experts that had to leave and of those that are not cached
+        std::sort(lent_keys.begin(), lent_keys.end(), [&](int a, int b) { return xc_count[a] > xc_count[b]; });
+        for (int key : lent_keys) {
+            if (xc_filled >= xc_slots) break;
+            if (xc_slot_of[key] < 0) upload_expert(key, xc_filled++);
+        }
+        lent_keys.clear();
+    }
+    void init_expert_cache(size_t arena_need) {
         xc_slot_of.assign(layers.size() * (size_t) n_expert, -1);
         xc_count.assign(layers.size() * (size_t) n_expert, 0.0f);
         xc_down_off = (size_t) xc_nff * (n_lat / 32) * 17;
@@ -505,14 +564,26 @@ struct Engine::Impl : Scratch {
         size_t budget = free_b > reserve ? free_b - reserve : 0;
         if (opt.expert_cache_mb >= 0) budget = std::min(budget, (size_t) opt.expert_cache_mb << 20);
         xc_slots = (int) (budget / xc_slot_bytes);
-        if (xc_slots > 0) {
+        const int n_arena = (int) ((arena_need + xc_slot_bytes - 1) / xc_slot_bytes);
+        if (arena_need && xc_slots <= n_arena) {            // no room to share: the arena on its own, the cache from the rest
+            arena = dalloc<uint8_t>(arena_need); arena_size = arena_need;
+            budget = budget > arena_need ? budget - arena_need : 0;
+            xc_slots = (int) (budget / xc_slot_bytes);
+            xc_fixed = xc_slots;
+            if (xc_slots > 0) xc_pool = dalloc<uint8_t>((size_t) xc_slots * xc_slot_bytes);
+        } else if (xc_slots > 0) {
             xc_pool = dalloc<uint8_t>((size_t) xc_slots * xc_slot_bytes);
+            xc_fixed = xc_slots - n_arena;
+            arena = xc_pool + (size_t) xc_fixed * xc_slot_bytes; arena_size = (size_t) n_arena * xc_slot_bytes;
+        }
+        if (xc_slots > 0) {
             xc_stage = pinned<uint8_t>(xc_slot_bytes);
             xc_owner.assign(xc_slots, -1);
         }
-        fprintf(stderr, "expert cache: %d slots (%.2f GiB) of %zu experts\n", xc_slots,
+        fprintf(stderr, "expert cache: %d slots (%.2f GiB) of %zu experts", xc_slots,
                 (double) xc_slots * xc_slot_bytes / 1073741824.0, xc_count.size());
-        if (xc_slots > 0 && !opt.hot_file.empty()) load_hot_file();
+        if (xc_slots > xc_fixed) fprintf(stderr, "; %d of them make room while a long prompt is read", xc_slots - xc_fixed);
+        fprintf(stderr, "\n");
     }
 
     // one MXFP4 matrix: [rows][nblk][17 B] -> nibbles [rows][nblk][16 B] + exponents [rows][nblk]
@@ -1061,32 +1132,34 @@ struct Engine::Impl : Scratch {
     int w_cap = 0;                                  // tokens per expert pass
     std::vector<float *> w_streams;                 // residual streams of the sub-batches
 
-    void turbo_init() {
+    Scratch wide_set;                               // the set of the wide prefill (Bcap tokens per sub-batch)
+    __half * g_x_wide = nullptr; size_t g_x_wide_cap = 0;
+    void wide_alloc() {                             // device memory only through dalloc: runs twice (sizes, then pointers)
         const int K = std::max(1, std::min(opt.n_wide / Bcap, 16));
         w_cap = K * Bcap;
+        alloc_scratch(wide_set, Bcap, w_cap);
         w_streams.assign(K, nullptr);
-        w_streams[0] = streams;
+        w_streams[0] = wide_set.streams;
         for (int k = 1; k < K; ++k) w_streams[k] = dalloc<float>((size_t) Bcap * E * S);
-        // the per-token MoE buffers of set 0 hold all sub-batches
-        const size_t ms = n_expert + n_lat, N = w_cap;
-        if (K > 1) {
-            cudaFree(moe_logits); cudaFree(lat_out); cudaFree(d_miss); cudaFreeHost(h_moe); cudaFreeHost(h_lat);
-            dev_bytes -= (size_t) Bcap * (ms + 2 * n_lat) * sizeof(float);
-            moe_logits = dalloc<float>(N * ms); lat_out = dalloc<float>(N * n_lat); d_miss = dalloc<float>(N * n_lat);
-            h_moe = pinned<float>(N * ms); h_lat = pinned<float>(N * n_lat);
-        }
-        const size_t Pt = N * n_used;
+        const size_t wide = std::max(gC + gH * gV + gH + gH * gR, 12288);
+        g_x_wide_cap = (size_t) Bcap * wide; g_x_wide = dalloc<__half>(g_x_wide_cap);
+        const size_t Pt = (size_t) w_cap * n_used;
         t_pairs_cap = (int) Pt;
         t_wave_pairs = (int) std::min<size_t>(Pt, 8192);
         t_raw = (size_t) 2 * xc_nff * (n_lat / 32) * 17;
-        t_hctl = pinned<int>(2 * Pt); t_dctl = dalloc<int>(2 * Pt);
+        t_dctl = dalloc<int>(2 * Pt);
         t_xh = dalloc<__half>((size_t) t_wave_pairs * n_lat); t_o = dalloc<float>((size_t) t_wave_pairs * n_lat);
         t_h = dalloc<float>((size_t) t_wave_pairs * xc_nff); t_hh = dalloc<__half>((size_t) t_wave_pairs * xc_nff);
         t_w = dalloc<__half>((size_t) T_WAVE * 2 * xc_nff * n_lat);
         t_xinv = dalloc<float>(1); t_alpha = dalloc<float>(2 * T_WAVE);
         t_src = dalloc<int>(T_WAVE); t_shift = dalloc<int>(2 * T_WAVE);
+        for (int b = 0; b < T_RING; ++b) t_stage_d[b] = dalloc<uint8_t>(T_WAVE * t_raw);
+    }
+    void turbo_start() {
+        const size_t Pt = (size_t) w_cap * n_used;
+        t_hctl = pinned<int>(2 * Pt);
         for (int b = 0; b < T_RING; ++b) {
-            t_stage_h[b] = pinned<uint8_t>(T_WAVE * t_raw); t_stage_d[b] = dalloc<uint8_t>(T_WAVE * t_raw);
+            t_stage_h[b] = pinned<uint8_t>(T_WAVE * t_raw);
             CU(cudaEventCreateWithFlags(&t_used[b], cudaEventDisableTiming));
         }
         CU(cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking));   // the default stream must not wait for the copies
@@ -1372,8 +1445,9 @@ struct Engine::Impl : Scratch {
     void mtp_run(const int32_t * toks, int n, float * logits) {
         Layer & l = layers[n_layer];
         use(0);
-        for (int i = 0; i < n; i += Bset) {
-            const int B = std::min(Bset, n - i);
+        const int cap = logits ? Bset : set_cap;       // a draft is a few tokens; catching up takes what the set holds
+        for (int i = 0; i < n; i += cap) {
+            const int B = std::min(cap, n - i);
             const int p0 = mtp_pos;
             const int hr = p0 - 1 - hb_first;
             if (hr < 0 || hr + B > Bmax + 2) throw std::runtime_error("MTP: output states not available");
@@ -1387,9 +1461,13 @@ struct Engine::Impl : Scratch {
             k_sum<<<nb((size_t) B * E), 256>>>(res, x0, upd, B * E);
             k_rms_norm<<<B, 1024>>>(res, l.ffn_norm, cur, E, rms_eps);
             k_rms_norm<<<B, 1024>>>(x0, l.pre_exp_norm, routed, E, rms_eps);
-            xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
-            const auto job = moe_front(l, B);
-            moe_back(l, B, job());
+            // Catching up only has to bring the layer's attention cache up to date; the experts
+            // matter for the logits of the last token alone.
+            if (logits && i + B == n) {
+                xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
+                const auto job = moe_front(l, B);
+                moe_back(l, B, job());
+            }
             mtp_pos += B;
             if (logits && i + B == n) {
                 k_add<<<nb(E), 256>>>(res + (size_t) (B - 1) * E, upd + (size_t) (B - 1) * E, E);
@@ -1477,6 +1555,14 @@ struct Engine::Impl : Scratch {
         const double e0 = tm.expert_ms;
         if (has_mtp && mtp_pos > n_pos && tokens[0] != mtp_ahead) mtp_pos = n_pos;
         use(0);
+        lend();
+        // the wide set and its fp16 buffer take the place of the first set for this pass
+        struct Swap {
+            Impl & m;
+            void flip() { std::swap(static_cast<Scratch &>(m), m.wide_set); std::swap(m.g_x, m.g_x_wide); std::swap(m.g_x_cap, m.g_x_wide_cap); }
+            Swap(Impl & i) : m(i) { flip(); }
+            ~Swap() { m.streams = m.w_streams[0]; flip(); }
+        } swap_sets(*this);
         const int K = (N + Bcap - 1) / Bcap, per = (N + K - 1) / K, base = n_pos;
         auto sub = [&](int k) {                               // make sub-batch k the active one
             streams = w_streams[k];
@@ -1507,9 +1593,8 @@ struct Engine::Impl : Scratch {
             hist.resize(n_pos);
             hist.insert(hist.end(), tokens + off, tokens + off + nB);
             n_pos += nB;
-            if (!last) mtp_catch_up();
+            mtp_catch_up();                                   // here, while the wide set is active
         }
-        streams = w_streams[0];
         if (!logits_last && !logits_all) CU(cudaDeviceSynchronize());
         const uint64_t before = tm.tokens;
         tm.tokens += N;
@@ -1523,6 +1608,7 @@ struct Engine::Impl : Scratch {
         xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
         const bool turbo = turbo_min && B >= turbo_min && !dump;
         if (turbo) { forward_wide(tokens, B, logits_last, logits_all); return; }
+        unlend();
         // a speculative pair also runs as two halves of one token: the guess's GPU work overlaps
         // the CPU experts of the token before it
         const bool pair = save_mid && B == 2 && spec_pipe && has_other && !dump;
@@ -1615,6 +1701,7 @@ struct Engine::Impl : Scratch {
             forward(tokens + i, B, last ? logits_last : nullptr, logits_all ? logits_all + (size_t) i * V : nullptr);
             if (B > 1) mtp_catch_up();     // prefill; single tokens are caught up by the next draft()
         }
+        unlend();                          // the prompt is read: the arena holds experts again
     }
 
     // The recurrent state at one position (the attention caches are positional and need no copy).
