@@ -1,0 +1,92 @@
+// nc-run: run token ids through the engine; dump logits / layer states; greedy generation.
+#include "engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static double now_ms() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+int main(int argc, char ** argv) {
+    nc::EngineOptions opt;
+    std::string tokens_arg, dump_logits, dump_layers;
+    int n_gen = 0;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(1); } return argv[++i]; };
+        if (a == "-m" || a == "--model") opt.model_path = next();
+        else if (a == "--ctx") opt.n_ctx = atoi(next().c_str());
+        else if (a == "--threads") opt.n_threads = atoi(next().c_str());
+        else if (a == "--tokens") tokens_arg = next();
+        else if (a == "--gen") n_gen = atoi(next().c_str());
+        else if (a == "--dump-logits") dump_logits = next();
+        else if (a == "--dump-layers") dump_layers = next();
+        else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
+    }
+    if (opt.model_path.empty() || tokens_arg.empty()) {
+        fprintf(stderr, "usage: nc-run -m model.gguf --tokens 1,2,3 [--gen N] [--ctx N] [--threads N]\n"
+                        "              [--dump-logits file] [--dump-layers file]\n");
+        return 1;
+    }
+    std::vector<int32_t> tokens;
+    {
+        std::stringstream ss(tokens_arg);
+        std::string t;
+        while (std::getline(ss, t, ',')) if (!t.empty()) tokens.push_back(atoi(t.c_str()));
+    }
+    try {
+        nc::Engine eng(opt);
+        std::vector<float> logits(eng.n_vocab());
+        FILE * fl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
+
+        double t0 = now_ms();
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const bool last = i + 1 == tokens.size();
+            if (last && !dump_layers.empty()) eng.set_dump_layers(true);
+            eng.decode(tokens[i], (fl || last) ? logits.data() : nullptr);
+            if (fl) fwrite(logits.data(), sizeof(float), logits.size(), fl);
+        }
+        double t1 = now_ms();
+        fprintf(stderr, "prompt: %zu tokens, %.1f ms/token\n", tokens.size(), (t1 - t0) / tokens.size());
+        if (fl) fclose(fl);
+        if (!dump_layers.empty()) {
+            FILE * f = fopen(dump_layers.c_str(), "wb");
+            for (const auto & d : eng.layer_dumps()) fwrite(d.data(), sizeof(float), d.size(), f);
+            fclose(f);
+            eng.set_dump_layers(false);
+        }
+        int best = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+        printf("argmax after prompt: %d (%.4f)\n", best, logits[best]);
+
+        if (n_gen > 0) {
+            const nc::Timings before = eng.timings();
+            t0 = now_ms();
+            printf("generated:");
+            for (int i = 0; i < n_gen; ++i) {
+                printf(" %d", best);
+                fflush(stdout);
+                eng.decode(best, logits.data());
+                best = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+            }
+            t1 = now_ms();
+            const nc::Timings & tm = eng.timings();
+            printf("\n");
+            fprintf(stderr, "gen: %d tokens, %.2f tok/s (%.1f ms/token: gpu %.1f, experts %.1f, top-k sync %.1f)\n",
+                    n_gen, n_gen * 1000.0 / (t1 - t0), (t1 - t0) / n_gen,
+                    (tm.dense_ms - before.dense_ms) / n_gen, (tm.expert_ms - before.expert_ms) / n_gen,
+                    (tm.sync_ms - before.sync_ms) / n_gen);
+        }
+    } catch (const std::exception & e) {
+        fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}

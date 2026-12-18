@@ -1,0 +1,44 @@
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace nc {
+
+struct EngineOptions {
+    std::string model_path;
+    int n_ctx = 8192;
+    int n_threads = 8;
+};
+
+struct Timings {
+    double dense_ms = 0, expert_ms = 0, sync_ms = 0;
+    uint64_t tokens = 0;
+};
+
+class Engine {
+public:
+    explicit Engine(const EngineOptions & opt);
+    ~Engine();
+
+    int n_vocab() const;
+    int n_embd() const;
+    int pos() const;
+    void reset();
+
+    // Runs one token through the trunk. If logits != nullptr, also computes the
+    // output logits into it (n_vocab floats).
+    void decode(int32_t token, float * logits);
+
+    // Debug: copy of the residual streams [n_embd][3] after layer il of the last decode.
+    void set_dump_layers(bool on);
+    const std::vector<std::vector<float>> & layer_dumps() const;
+    const Timings & timings() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+} // namespace nc
