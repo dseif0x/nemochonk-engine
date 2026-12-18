@@ -60,8 +60,9 @@ the other half's mixers.
 What limits it: one batch still moves 20 to 45 GB of expert weights from RAM to
 the card, and that transfer is what the GPU waits for (a third of the time);
 with around 80 tokens per expert the products themselves are bound by reading
-the fp16 weights, not by arithmetic. Beyond that, and the card's fp16 peak (about 110 TFLOPS measured) puts the ceiling
-for this model near 12,000 tok/s. `NC_TURBO_MIN=0` turns the large-batch path
+the fp16 weights, not by arithmetic. The hard ceiling is far above: the card's
+fp16 peak (about 110 TFLOPS measured) would allow about 12,000 tok/s for this
+model. `NC_TURBO_MIN=0` turns the large-batch path
 off, `NC_GEMM_MIN_B=0` cuBLAS altogether.
 
 How the speed came about, each step measured on a 1,600-token text:
