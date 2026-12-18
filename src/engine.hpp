@@ -10,11 +10,14 @@ struct EngineOptions {
     std::string model_path;
     int n_ctx = 8192;
     int n_threads = 8;
+    int expert_cache_mb = -1;      // VRAM for hot experts; -1: whatever is free, 0: off
+    std::string hot_file;          // expert usage, loaded at start (preload) and saved at exit
 };
 
 struct Timings {
     double dense_ms = 0, expert_ms = 0, sync_ms = 0;
-    uint64_t tokens = 0;
+    double upload_ms = 0;
+    uint64_t tokens = 0, expert_calls = 0, expert_hits = 0, expert_uploads = 0;
 };
 
 class Engine {

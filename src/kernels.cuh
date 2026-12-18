@@ -300,4 +300,70 @@ __global__ void k_attn_out(const float * __restrict__ V, const int * __restrict_
     }
 }
 
+
+// ---------------------------------------------------------------- routed experts, native MXFP4
+// The 4-bit weights stay 4-bit in VRAM. A cache slot holds one expert, repacked on upload so
+// that the nibbles are word-aligned (same size as in the GGUF):
+//   up:   nibbles [n_ff][n_lat/32][16 B], then E8M0 exponents [n_ff][n_lat/32]
+//   down: nibbles [n_lat][n_ff/32][16 B], then E8M0 exponents [n_lat][n_ff/32]
+// In a block, byte j holds weight j (low nibble) and weight j+16 (high nibble).
+__device__ __forceinline__ float mxfp4_val(uint32_t n) {
+    const float f = (float) ((uint32_t) (0x0C08060403020100ull >> ((n & 7u) * 8u)) & 0xffu);
+    return (n & 8u) ? -f : f;
+}
+
+__device__ __forceinline__ float e8m0_scale(uint32_t e) {   // 2^(e-128)
+    return __uint_as_float(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23));
+}
+
+__device__ __forceinline__ float mxfp4_block_dot(const uint32_t * __restrict__ q, const float * __restrict__ x) {
+    float acc = 0.0f;
+    for (int w = 0; w < 4; ++w) {
+        uint32_t v = q[w];
+        const float4 lo = *(const float4 *) (x + 4 * w);
+        const float4 hi = *(const float4 *) (x + 4 * w + 16);
+        acc += mxfp4_val(v) * lo.x + mxfp4_val(v >> 4) * hi.x;
+        acc += mxfp4_val(v >> 8) * lo.y + mxfp4_val(v >> 12) * hi.y;
+        acc += mxfp4_val(v >> 16) * lo.z + mxfp4_val(v >> 20) * hi.z;
+        acc += mxfp4_val(v >> 24) * lo.w + mxfp4_val(v >> 28) * hi.w;
+    }
+    return acc;
+}
+
+// y[i][r] = f(W_i[r] . x_i) for the experts in slots[0..n), one warp per row.
+// x_stride = 0: all experts read the same x. clamp > 0: squared ReLU with the tanh clamp.
+// wgt != nullptr: scale the result by wgt[i].
+__global__ void k_mxfp4_mv(const uint8_t * __restrict__ pool, const int * __restrict__ slots, size_t slot_bytes,
+                           size_t mat_off, const float * __restrict__ x, int x_stride, float * __restrict__ y,
+                           int rows, int nblk, float clamp, const float * __restrict__ wgt) {
+    const int lane = threadIdx.x & 31;
+    const int gr = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int i = gr / rows, r = gr - i * rows;
+    const uint8_t * m = pool + (size_t) slots[i] * slot_bytes + mat_off;
+    const uint32_t * q = (const uint32_t *) m + (size_t) r * nblk * 4;
+    const uint8_t * ex = m + (size_t) rows * nblk * 16 + (size_t) r * nblk;
+    const float * xi = x + (size_t) i * x_stride;
+    float acc = 0.0f;
+    for (int b = lane; b < nblk; b += 32) acc += mxfp4_block_dot(q + b * 4, xi + b * 32) * e8m0_scale(ex[b]);
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        if (clamp > 0.0f) {
+            acc = clamp * tanhf(acc / clamp);
+            acc = acc > 0.0f ? acc * acc : 0.0f;
+        }
+        if (wgt) acc *= wgt[i];
+        y[(size_t) i * rows + r] = acc;
+    }
+}
+
+// out[j] = base[j] + sum_i parts[i][j]
+__global__ void k_exp_combine(float * __restrict__ out, const float * __restrict__ base,
+                              const float * __restrict__ parts, int n_parts, int n) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    float v = base[j];
+    for (int i = 0; i < n_parts; ++i) v += parts[(size_t) i * n + j];
+    out[j] = v;
+}
+
 } // namespace nc

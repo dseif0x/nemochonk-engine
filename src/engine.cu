@@ -4,6 +4,7 @@
 #include "gguf.hpp"
 #include "kernels.cuh"
 
+#include <sys/mman.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -83,6 +84,17 @@ struct Engine::Impl {
     float *aq, *akv, *att_logits, *att_out, *iq, *iqn, *iw, *iscore;
     int * att_idx;
     float *moe_logits, *latent, *lat_out, *lat_n, *sh_h, *sh_o, *logits_d, *emb_d;
+    // GPU expert cache (hot experts, native MXFP4)
+    uint8_t * xc_pool = nullptr;
+    uint8_t * xc_stage = nullptr;              // pinned, one slot
+    size_t xc_slot_bytes = 0, xc_down_off = 0;
+    int xc_slots = 0, xc_filled = 0, xc_nff = 0;
+    std::vector<int32_t> xc_slot_of;           // [layer][expert] -> slot or -1
+    std::vector<int32_t> xc_owner;             // slot -> layer*n_expert+expert
+    std::vector<float> xc_count;               // decayed use counts, [layer][expert]
+    int xc_tok_uploads = 0;
+    int *d_slots; float *d_wgt, *exp_h, *exp_o, *d_miss;
+    struct HitCtl { int slots[16]; float wgt[16]; } * h_ctl;
     // pinned host
     float *h_moe, *h_lat, *h_emb, *h_score;
     int * h_idx;
@@ -94,7 +106,32 @@ struct Engine::Impl {
     Timings tm;
     size_t dev_bytes = 0;
 
-    Impl(const EngineOptions & o) : opt(o), gg(o.model_path), pool(std::max(0, o.n_threads - 1)) { g_ref_q8 = ref_round != 0; load(); }
+    std::vector<uint32_t> expert_use;   // [layer][expert] call counts (NC_EXPERT_STATS)
+
+    Impl(const EngineOptions & o) : opt(o), gg(o.model_path), pool(std::max(0, o.n_threads - 1)) {
+        g_ref_q8 = ref_round != 0;
+        load();
+        // experts are read straight from the mapping: fault it in up front (no first-touch stalls)
+        if (const char * pf = getenv("NC_PREFAULT")) {
+            const double t0 = now_ms();
+            if (atoi(pf) && madvise((void *) gg.base(), gg.size(), 22 /* MADV_POPULATE_READ */) != 0) perror("madvise");
+            fprintf(stderr, "prefault: %.1f s\n", (now_ms() - t0) / 1000);
+        }
+    }
+    ~Impl() {
+        save_hot_file();
+        if (!getenv("NC_EXPERT_STATS") || expert_use.empty()) return;
+        std::vector<uint32_t> u(expert_use);
+        std::sort(u.begin(), u.end(), std::greater<uint32_t>());
+        uint64_t total = 0, acc = 0; size_t used = 0;
+        for (uint32_t c : u) { total += c; used += c != 0; }
+        fprintf(stderr, "expert stats: %llu calls, %zu of %zu experts touched\n", (unsigned long long) total, used, u.size());
+        size_t marks[] = {250, 500, 1000, 1500, 2000, 3000, 4000, 6000, 8000}, mi = 0;
+        for (size_t i = 0; i < u.size() && mi < 9; ++i) {
+            acc += u[i];
+            if (i + 1 == marks[mi]) { fprintf(stderr, "  top %5zu experts cover %5.1f %%\n", marks[mi], 100.0 * acc / total); ++mi; }
+        }
+    }
 
     template <typename T> T * dalloc(size_t n) {
         void * p; CU(cudaMalloc(&p, n * sizeof(T)));
@@ -249,9 +286,114 @@ struct Engine::Impl {
         logits_d = dalloc<float>(V); emb_d = dalloc<float>(E);
         h_moe = pinned<float>(n_expert + n_lat); h_lat = pinned<float>(n_lat);
         h_emb = pinned<float>(E); h_score = pinned<float>(opt.n_ctx); h_idx = pinned<int>(top_k);
+        d_slots = dalloc<int>(16); d_wgt = dalloc<float>(16); d_miss = dalloc<float>(n_lat);
+        h_ctl = pinned<HitCtl>(1);
         CU(cudaDeviceSynchronize());
         fprintf(stderr, "nemochonk: %d layers, %.2f GiB on the GPU, loaded in %.1f s\n",
                 n_layer, dev_bytes / 1073741824.0, (now_ms() - t0) / 1000.0);
+        init_expert_cache();
+    }
+
+    // ---- GPU expert cache
+    void init_expert_cache() {
+        for (const Layer & l : layers) {
+            if (!l.n_ff_exp) continue;
+            if (xc_nff && xc_nff != l.n_ff_exp) throw std::runtime_error("expert sizes differ between layers");
+            xc_nff = l.n_ff_exp;
+        }
+        xc_slot_of.assign(layers.size() * (size_t) n_expert, -1);
+        xc_count.assign(layers.size() * (size_t) n_expert, 0.0f);
+        exp_h = dalloc<float>((size_t) 16 * xc_nff); exp_o = dalloc<float>((size_t) 16 * n_lat);
+        xc_down_off = (size_t) xc_nff * (n_lat / 32) * 17;
+        xc_slot_bytes = xc_down_off + (size_t) n_lat * (xc_nff / 32) * 17;
+        size_t free_b = 0, total_b = 0;
+        CU(cudaMemGetInfo(&free_b, &total_b));
+        const size_t reserve = (size_t) 256 << 20;
+        size_t budget = free_b > reserve ? free_b - reserve : 0;
+        if (opt.expert_cache_mb >= 0) budget = std::min(budget, (size_t) opt.expert_cache_mb << 20);
+        xc_slots = (int) (budget / xc_slot_bytes);
+        if (xc_slots > 0) {
+            xc_pool = dalloc<uint8_t>((size_t) xc_slots * xc_slot_bytes);
+            xc_stage = pinned<uint8_t>(xc_slot_bytes);
+            xc_owner.assign(xc_slots, -1);
+        }
+        fprintf(stderr, "expert cache: %d slots (%.2f GiB) of %zu experts\n", xc_slots,
+                (double) xc_slots * xc_slot_bytes / 1073741824.0, xc_count.size());
+        if (xc_slots > 0 && !opt.hot_file.empty()) load_hot_file();
+    }
+
+    // one MXFP4 matrix: [rows][nblk][17 B] -> nibbles [rows][nblk][16 B] + exponents [rows][nblk]
+    static void repack(const uint8_t * src, uint8_t * dst, int rows, int nblk) {
+        uint8_t * nib = dst;
+        uint8_t * ex = dst + (size_t) rows * nblk * 16;
+        const size_t n = (size_t) rows * nblk;
+        for (size_t b = 0; b < n; ++b, src += 17) {
+            ex[b] = src[0];
+            memcpy(nib + b * 16, src + 1, 16);
+        }
+    }
+
+    void upload_expert(int key, int slot) {
+        const double t0 = now_ms();
+        const Layer & l = layers[key / n_expert];
+        const int e = key % n_expert;
+        const size_t up_sz = xc_down_off, dn_sz = xc_slot_bytes - xc_down_off;
+        repack(l.up_exps + e * up_sz, xc_stage, xc_nff, n_lat / 32);
+        repack(l.down_exps + e * dn_sz, xc_stage + xc_down_off, n_lat, xc_nff / 32);
+        CU(cudaMemcpy(xc_pool + (size_t) slot * xc_slot_bytes, xc_stage, xc_slot_bytes, cudaMemcpyHostToDevice));
+        if (xc_owner[slot] >= 0) xc_slot_of[xc_owner[slot]] = -1;
+        xc_owner[slot] = key;
+        xc_slot_of[key] = slot;
+        ++tm.expert_uploads;
+        tm.upload_ms += now_ms() - t0;
+    }
+
+    // after a MoE layer ran: count the uses, fill free slots, replace a cold expert by a hotter one
+    void cache_maintain(int il, const int * order) {
+        if (xc_slots == 0) return;
+        const size_t base = (size_t) il * n_expert;
+        int cand = -1;
+        for (int i = 0; i < n_used; ++i) {
+            const int key = (int) base + order[i];
+            xc_count[key] += 1.0f;
+            if (xc_slot_of[key] >= 0) continue;
+            if (xc_filled < xc_slots) {
+                if (xc_tok_uploads < 16) { upload_expert(key, xc_filled++); ++xc_tok_uploads; }
+            } else if (cand < 0 || xc_count[key] > xc_count[cand]) {
+                cand = key;
+            }
+        }
+        if (cand < 0 || xc_tok_uploads >= 8) return;
+        int victim = 0;
+        for (int s = 1; s < xc_slots; ++s) if (xc_count[xc_owner[s]] < xc_count[xc_owner[victim]]) victim = s;
+        if (xc_count[cand] > 1.25f * xc_count[xc_owner[victim]] + 1.0f) { upload_expert(cand, victim); ++xc_tok_uploads; }
+    }
+
+    void load_hot_file() {
+        FILE * f = fopen(opt.hot_file.c_str(), "rb");
+        if (!f) return;
+        const double t0 = now_ms();
+        struct Rec { uint32_t key; float count; } r;
+        while (fread(&r, sizeof(r), 1, f) == 1) {
+            if (r.key >= xc_count.size() || !layers[r.key / n_expert].n_ff_exp) continue;
+            xc_count[r.key] = r.count;
+            if (xc_filled < xc_slots && xc_slot_of[r.key] < 0) upload_expert((int) r.key, xc_filled++);
+        }
+        fclose(f);
+        fprintf(stderr, "expert cache: preloaded %d experts in %.1f s\n", xc_filled, (now_ms() - t0) / 1000);
+    }
+
+    void save_hot_file() {
+        if (opt.hot_file.empty() || xc_count.empty()) return;
+        std::vector<uint32_t> keys;
+        for (uint32_t k = 0; k < xc_count.size(); ++k) if (xc_count[k] > 0.25f) keys.push_back(k);
+        std::sort(keys.begin(), keys.end(), [&](uint32_t a, uint32_t b) { return xc_count[a] > xc_count[b]; });
+        const std::string tmp = opt.hot_file + ".tmp";
+        FILE * f = fopen(tmp.c_str(), "wb");
+        if (!f) return;
+        for (uint32_t k : keys) { struct { uint32_t key; float count; } r = {k, xc_count[k]}; fwrite(&r, sizeof(r), 1, f); }
+        fclose(f);
+        rename(tmp.c_str(), opt.hot_file.c_str());
     }
 
     // ---- kernel launch helpers
@@ -354,38 +496,49 @@ struct Engine::Impl {
 
         const size_t up_sz = (size_t) l.n_ff_exp * (n_lat / 32) * 17;
         const size_t dn_sz = (size_t) n_lat * (l.n_ff_exp / 32) * 17;
+        const int il = (int) (&l - layers.data());
+        // hot experts run on the GPU from the cache, the rest on the CPU from the page cache
         ExpertJob jobs[16];
+        float miss_w[16];
         static thread_local std::vector<float> outs;
         outs.resize((size_t) n_used * n_lat);
+        int n_hit = 0, n_miss = 0;
         for (int i = 0; i < n_used; ++i) {
             const int e = order[i];
-            jobs[i] = {l.up_exps + e * up_sz, l.down_exps + e * dn_sz, h_moe + n_expert,
-                       outs.data() + (size_t) i * n_lat, n_lat, l.n_ff_exp, clamp};
-        }
-        pool.run(jobs, n_used);
-        if (const char * df = getenv("NC_MOE_DUMP")) {
-            // debugging aid: MoE intermediates of one layer (NC_MOE_LAYER), last call wins
-            const char * dl = getenv("NC_MOE_LAYER");
-            if (&l - layers.data() == (dl ? atoi(dl) : 4)) {
-                FILE * f = fopen(df, "wb");
-                float w[16];
-                for (int i = 0; i < n_used; ++i) w[i] = prob[order[i]] / wsum * w_scale;
-                fwrite(order, sizeof(int), n_used, f);
-                fwrite(w, sizeof(float), n_used, f);
-                fwrite(h_moe + n_expert, sizeof(float), n_lat, f);
-                fwrite(outs.data(), sizeof(float), outs.size(), f);
-                fclose(f);
+            const float w = prob[e] / wsum * w_scale;
+            const int slot = xc_slots ? xc_slot_of[(size_t) il * n_expert + e] : -1;
+            if (slot >= 0) {
+                h_ctl->slots[n_hit] = slot; h_ctl->wgt[n_hit] = w; ++n_hit;
+            } else {
+                jobs[n_miss] = {l.up_exps + e * up_sz, l.down_exps + e * dn_sz, h_moe + n_expert,
+                                outs.data() + (size_t) n_miss * n_lat, n_lat, l.n_ff_exp, clamp};
+                miss_w[n_miss++] = w;
             }
         }
-        for (int j = 0; j < n_lat; ++j) h_lat[j] = 0.0f;
-        for (int i = 0; i < n_used; ++i) {
-            const float w = prob[order[i]] / wsum * w_scale;
-            const float * o = outs.data() + (size_t) i * n_lat;
-            for (int j = 0; j < n_lat; ++j) h_lat[j] += w * o[j];
+        if (n_hit) {
+            CU(cudaMemcpy(d_slots, h_ctl->slots, sizeof(h_ctl->slots), cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(d_wgt, h_ctl->wgt, sizeof(h_ctl->wgt), cudaMemcpyHostToDevice));
+            k_mxfp4_mv<<<n_hit * l.n_ff_exp / 8, 256>>>(xc_pool, d_slots, xc_slot_bytes, 0, latent, 0, exp_h,
+                                                        l.n_ff_exp, n_lat / 32, clamp, nullptr);
+            k_mxfp4_mv<<<n_hit * n_lat / 8, 256>>>(xc_pool, d_slots, xc_slot_bytes, xc_down_off, exp_h, l.n_ff_exp,
+                                                   exp_o, n_lat, l.n_ff_exp / 32, 0.0f, d_wgt);
         }
+        for (int j = 0; j < n_lat; ++j) h_lat[j] = 0.0f;
+        if (n_miss) {
+            pool.run(jobs, n_miss);
+            for (int i = 0; i < n_miss; ++i) {
+                const float * o = outs.data() + (size_t) i * n_lat;
+                for (int j = 0; j < n_lat; ++j) h_lat[j] += miss_w[i] * o[j];
+            }
+        }
+        tm.expert_calls += n_used; tm.expert_hits += n_hit;
+        if (expert_use.empty()) expert_use.assign(layers.size() * (size_t) n_expert, 0);
+        for (int i = 0; i < n_used; ++i) ++expert_use[(size_t) il * n_expert + order[i]];
         double t2 = now_ms();
         tm.expert_ms += t2 - t1;
-        CU(cudaMemcpy(lat_out, h_lat, (size_t) n_lat * sizeof(float), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(d_miss, h_lat, (size_t) n_lat * sizeof(float), cudaMemcpyHostToDevice));
+        k_exp_combine<<<(n_lat + 255) / 256, 256>>>(lat_out, d_miss, exp_o, n_hit, n_lat);
+        cache_maintain(il, order);
 
         k_rms_norm<<<1, 256>>>(lat_out, l.routed_norm, lat_n, n_lat, rms_eps);
         mv(l.latent_up, lat_n, upd);
@@ -431,6 +584,8 @@ struct Engine::Impl {
         }
         ++n_pos;
         ++tm.tokens;
+        xc_tok_uploads = 0;
+        if ((tm.tokens & 2047) == 0) for (float & c : xc_count) c *= 0.5f;   // age the use counts
         tm.dense_ms += (now_ms() - t_start) - (tm.expert_ms - e0) - (tm.sync_ms - s0);
     }
 

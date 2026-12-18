@@ -26,6 +26,14 @@ int main(int argc, char ** argv) {
         else if (a == "--ctx") opt.n_ctx = atoi(next().c_str());
         else if (a == "--threads") opt.n_threads = atoi(next().c_str());
         else if (a == "--tokens") tokens_arg = next();
+        else if (a == "--tokens-file") {
+            FILE * f = fopen(next().c_str(), "r");
+            if (!f) { fprintf(stderr, "cannot open tokens file\n"); return 1; }
+            for (int c; (c = fgetc(f)) != EOF;) tokens_arg += (c >= '0' && c <= '9') ? (char) c : ',';
+            fclose(f);
+        }
+        else if (a == "--expert-cache-mb") opt.expert_cache_mb = atoi(next().c_str());
+        else if (a == "--hot-file") opt.hot_file = next();
         else if (a == "--gen") n_gen = atoi(next().c_str());
         else if (a == "--dump-logits") dump_logits = next();
         else if (a == "--dump-layers") dump_layers = next();
@@ -33,6 +41,7 @@ int main(int argc, char ** argv) {
     }
     if (opt.model_path.empty() || tokens_arg.empty()) {
         fprintf(stderr, "usage: nc-run -m model.gguf --tokens 1,2,3 [--gen N] [--ctx N] [--threads N]\n"
+                        "              [--tokens-file f] [--expert-cache-mb N] [--hot-file f]\n"
                         "              [--dump-logits file] [--dump-layers file]\n");
         return 1;
     }
@@ -83,6 +92,9 @@ int main(int argc, char ** argv) {
                     n_gen, n_gen * 1000.0 / (t1 - t0), (t1 - t0) / n_gen,
                     (tm.dense_ms - before.dense_ms) / n_gen, (tm.expert_ms - before.expert_ms) / n_gen,
                     (tm.sync_ms - before.sync_ms) / n_gen);
+            fprintf(stderr, "experts: %.1f %% on the GPU, %llu uploads (%.1f ms)\n",
+                    100.0 * (tm.expert_hits - before.expert_hits) / std::max<uint64_t>(1, tm.expert_calls - before.expert_calls),
+                    (unsigned long long) (tm.expert_uploads - before.expert_uploads), tm.upload_ms - before.upload_ms);
         }
     } catch (const std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
