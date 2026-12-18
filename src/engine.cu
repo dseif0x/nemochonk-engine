@@ -4,6 +4,8 @@
 #include "gguf.hpp"
 #include "kernels.cuh"
 
+#include <cublas_v2.h>
+
 #include <sys/mman.h>
 #include <algorithm>
 #include <chrono>
@@ -15,6 +17,10 @@
 #include <future>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <memory>
 
 namespace nc {
 
@@ -33,6 +39,7 @@ struct Mat {            // dense weight on the device, y = W x with W [rows][col
     uint8_t * ex = nullptr;   // FP8: block exponents
     uint32_t type = 0;
     int rows = 0, cols = 0;
+    mutable float gscale = 0.0f;   // power of two that brings the largest weight near 2^7 (fp16 copy for cuBLAS)
 };
 
 struct Layer {
@@ -122,6 +129,8 @@ struct Engine::Impl : Scratch {
     const uint16_t * tok_embd = nullptr;   // host (mmap), bf16
 
     int Bmax = 1;                 // tokens per forward call
+    int Bcap = 1;                 // tokens the first scratch set holds
+    int turbo_min = getenv("NC_TURBO_MIN") ? atoi(getenv("NC_TURBO_MIN")) : 1024;   // 0: off
     int Bset = 1;                 // tokens per scratch set (half of Bmax when prefill is pipelined)
     static constexpr int head_B = 8;
     float * logits_d = nullptr;
@@ -177,7 +186,17 @@ struct Engine::Impl : Scratch {
         }
     }
     ~Impl() {
+        if (t_thread.joinable()) {
+            { std::lock_guard<std::mutex> lk(t_mu); t_stop = true; }
+            t_cv.notify_all();
+            t_thread.join(); t_thread2.join();
+        }
         save_hot_file();
+        if (tp_calls) fprintf(stderr, "expert waves: %ld GEMM calls, host time in the calls %.2f s%s\n", tp_calls, tp_gemm_host / 1e3, tprof ? "" : " (NC_TPROF=1 for GPU times)");
+        if (tprof) fprintf(stderr, "expert waves: wait+decode %.2f s, GEMM+act %.2f s\n", tp_dec / 1e3, tp_gemm / 1e3);
+        if (up_bytes && getenv("NC_PROFILE"))
+            fprintf(stderr, "uploader: %.1f GB, RAM copy %.2f s (%.1f GB/s), to GPU %.2f s (%.1f GB/s), waited for the GPU %.2f s; GPU waited for uploads %.2f s\n",
+                    up_bytes / 1e9, up_copy / 1e3, up_bytes / 1e6 / up_copy, up_h2d / 1e3, up_bytes / 1e6 / up_h2d, up_wait / 1e3, up_main_wait / 1e3);
         for (auto & p : prof_acc) fprintf(stderr, "  %-14s %7.3f ms/token\n", p.first.c_str(), p.second / std::max<uint64_t>(1, tm.tokens));
         if (!getenv("NC_EXPERT_STATS") || xc_count.empty()) return;
         std::vector<float> u(xc_count);
@@ -365,15 +384,33 @@ struct Engine::Impl : Scratch {
 
         Bmax = std::max(1, opt.n_batch);
         has_other = Bmax >= 32;
-        Bset = has_other ? (Bmax + 1) / 2 : Bmax;
+        // Bset: tokens per pipelined half (and per attention chunk). Batches of turbo_min tokens
+        // and more go through the first set in one piece (experts on cuBLAS, see moe_turbo).
+        Bset = has_other ? std::min((Bmax + 1) / 2, 128) : Bmax;
+        if (turbo_min <= 0 || Bmax < turbo_min || gemm_min_b <= 0) turbo_min = 0;
+        Bcap = turbo_min ? Bmax : Bset;
         P = Bset * n_used;
         for (const Layer & l : layers) {
             if (!l.n_ff_exp) continue;
             if (xc_nff && xc_nff != l.n_ff_exp) throw std::runtime_error("expert sizes differ between layers");
             xc_nff = l.n_ff_exp;
         }
-        alloc_scratch(*this);
-        if (has_other) alloc_scratch(other);
+        alloc_scratch(*this, Bcap);
+        if (has_other) alloc_scratch(other, Bset);
+        {
+            const size_t wide = std::max(gC, 12288);
+            gemm_init(wide * E, (size_t) Bcap * wide);
+            if (cub) {   // one call now, so that cuBLAS takes its workspace before the expert cache takes the rest
+                const float one = 1.0f;
+                CU(cudaMemcpy(g_alpha, &one, sizeof(float), cudaMemcpyHostToDevice));
+                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, (int) wide, Bcap, E, g_alpha, g_w, CUDA_R_16F, E, g_x, CUDA_R_16F, E,
+                             g_zero, big, CUDA_R_32F, (int) wide, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, E, Bcap, (int) wide, g_alpha, g_w, CUDA_R_16F, (int) wide, g_x, CUDA_R_16F, (int) wide,
+                             g_zero, big, CUDA_R_32F, E, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                CU(cudaDeviceSynchronize());
+            }
+            if (turbo_min) turbo_init();
+        }
         logits_d = dalloc<float>((size_t) head_B * V);
         hbuf = dalloc<float>((size_t) (Bmax + 2) * E);
         ck_h = dalloc<float>(E);
@@ -383,8 +420,9 @@ struct Engine::Impl : Scratch {
         init_expert_cache();
     }
 
-    void alloc_scratch(Scratch & s) {
-        const size_t B = Bset;
+    void alloc_scratch(Scratch & s, int cap) {
+        const size_t B = cap;
+        const size_t C = Bset;                     // attention runs in chunks of Bset queries
         const size_t wide = std::max(gC, 12288);
         s.streams = dalloc<float>(B * E * S);
         s.cur = dalloc<float>(B * E); s.routed = dalloc<float>(B * E); s.upd = dalloc<float>(B * E);
@@ -393,11 +431,11 @@ struct Engine::Impl : Scratch {
         s.gate = dalloc<float>(B * gH * gV); s.alpha = dalloc<float>(B * gH); s.beta = dalloc<float>(B * gH * gR);
         s.gout = dalloc<float>(B * gH * gV);
         s.aq = dalloc<float>(B * n_head * head_dim); s.akv = dalloc<float>(B * head_dim);
-        s.att_logits = dalloc<float>(B * n_head * std::min(opt.n_ctx, std::max(top_k, 1)));
+        s.att_logits = dalloc<float>(C * n_head * std::min(opt.n_ctx, std::max(top_k, 1)));
         s.att_out = dalloc<float>(B * n_head * head_dim);
         s.iq = dalloc<float>(B * idx_heads * idx_dim); s.iqn = dalloc<float>(B * E); s.iw = dalloc<float>(B * idx_heads);
-        s.iscore = dalloc<float>(B * opt.n_ctx);
-        s.att_idx = dalloc<int>(B * top_k); s.att_m = dalloc<int>(B);
+        s.iscore = dalloc<float>(C * opt.n_ctx);
+        s.att_idx = dalloc<int>(C * top_k); s.att_m = dalloc<int>(C);
         s.moe_logits = dalloc<float>(B * (n_expert + n_lat));
         s.lat_out = dalloc<float>(B * n_lat); s.lat_n = dalloc<float>(B * n_lat); s.d_miss = dalloc<float>(B * n_lat);
         s.sh_h = dalloc<float>(B * 4096); s.sh_o = dalloc<float>(B * E);
@@ -511,6 +549,7 @@ struct Engine::Impl : Scratch {
     }
 
     // ---- kernel launch helpers
+    bool fake_hits = getenv("NC_FAKE_HITS") != nullptr;   // every expert call counts as cached (GPU-only cost)
     int mm_nr = getenv("NC_MM_NR") ? atoi(getenv("NC_MM_NR")) : 4;   // rows per warp in the FP8 matmul
     // y[t] = W x[t] for B tokens (rows of x: xs apart, rows of y: ys apart)
     template <int NB> void mm_part(const Mat & m, const float * x, int xs, float * y, int ys, int groups) {
@@ -529,7 +568,54 @@ struct Engine::Impl : Scratch {
             k_mm_f32<NB><<<grid, 256>>>((const float *) m.p, x, xs, y, ys, m.rows, m.cols);
         }
     }
+    // ---- large batches: cuBLAS on tensor cores. The matrix is expanded to fp16 for the call
+    // (50 times the arithmetic rate of the kernels above); the result is accumulated in fp32.
+    cublasHandle_t cub = nullptr;
+    __half * g_w = nullptr, * g_x = nullptr;
+    unsigned * g_amax = nullptr;
+    float * g_alpha = nullptr, * g_zero = nullptr;
+    size_t g_w_cap = 0, g_x_cap = 0;
+    float * g_ihs = nullptr, * g_alpha2 = nullptr;   // indexer: head products, scale
+    size_t g_ihs_cap = 0;
+    int gemm_min_b = getenv("NC_GEMM_MIN_B") ? atoi(getenv("NC_GEMM_MIN_B")) : 16;   // 0 turns it off
+
+    void gemm_init(size_t w_cap, size_t x_cap) {
+        if (gemm_min_b <= 0) return;
+        if (cublasCreate(&cub) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasCreate failed");
+        cublasSetPointerMode(cub, CUBLAS_POINTER_MODE_DEVICE);
+        g_w_cap = w_cap; g_x_cap = x_cap;
+        g_w = dalloc<__half>(w_cap); g_x = dalloc<__half>(x_cap);
+        g_amax = dalloc<unsigned>(1); g_alpha = dalloc<float>(1); g_zero = dalloc<float>(1);
+        g_alpha2 = dalloc<float>(1);
+        g_ihs_cap = std::max<size_t>((size_t) 4 << 20, (size_t) 32 * 4 * opt.n_ctx);
+        g_ihs = dalloc<float>(g_ihs_cap);
+    }
+    static int kind_of(const Mat & m) { return m.type == T_FP8 ? 0 : m.type == T_BF16 ? 1 : 2; }
+    bool mm_gemm(const Mat & m, const float * x, int xs, float * y, int ys, int B) {
+        const size_t n = (size_t) m.rows * m.cols;
+        if (!cub || B < gemm_min_b || n > g_w_cap || (size_t) B * m.cols > g_x_cap) return false;
+        const int kind = kind_of(m);
+        if (m.gscale == 0.0f) {                       // once per matrix
+            CU(cudaMemset(g_amax, 0, sizeof(unsigned)));
+            k_w_absmax<<<1024, 256>>>(m.p, m.ex, kind, n, g_amax);
+            float mx = 0.0f;
+            CU(cudaMemcpy(&mx, g_amax, sizeof(float), cudaMemcpyDeviceToHost));
+            m.gscale = mx > 0.0f ? ldexpf(1.0f, 7 - ilogbf(mx)) : 1.0f;
+        }
+        k_w_to_half<<<nb(n), 256>>>(m.p, m.ex, kind, n, m.gscale, g_w);
+        CU(cudaMemsetAsync(g_amax, 0, sizeof(unsigned)));
+        k_x_absmax<<<std::min<unsigned>(1024, nb((size_t) B * m.cols)), 256>>>(x, xs, m.cols, B, g_amax);
+        k_x_to_half<<<nb((size_t) B * m.cols), 256>>>(x, xs, m.cols, B, g_amax, 1.0f / m.gscale, g_x, g_alpha);
+        // y [B][ys] = W x: column-major, the stored matrix is W^T (cols x rows)
+        const cublasStatus_t st = cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, B, m.cols, g_alpha, g_w, CUDA_R_16F, m.cols,
+                                               g_x, CUDA_R_16F, m.cols, g_zero, y, CUDA_R_32F, ys, CUBLAS_COMPUTE_32F,
+                                               CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasGemmEx failed: " + std::to_string((int) st));
+        return true;
+    }
+
     void mm(const Mat & m, const float * x, int xs, float * y, int ys, int B) {
+        if (mm_gemm(m, x, xs, y, ys, B)) return;
         int t = 0;
         if (int g = (B - t) / 8) { mm_part<8>(m, x + (size_t) t * xs, xs, y + (size_t) t * ys, ys, g); t += g * 8; }
         if (int g = (B - t) / 4) { mm_part<4>(m, x + (size_t) t * xs, xs, y + (size_t) t * ys, ys, g); t += g * 4; }
@@ -578,23 +664,59 @@ struct Engine::Impl : Scratch {
         }
         const KVStore ck{l.cache_k, l.qk, l.sk}, cv{l.cache_v, l.qv, l.sv}, cik{l.cache_ik, l.qik, l.sik};
 
-        const int * idx = nullptr;
-        int m_max = n_max;
-        if (n_max > top_k) {
+        const bool sparse = n_max > top_k;
+        bool idx_gemm = false;
+        if (sparse) {
             // sparse attention: every query keeps its top-k positions by indexer score
             k_layer_norm<<<B, 1024>>>(cur, l.idx_q_norm, l.idx_q_norm_b, iqn, E, ln_eps);
             mm(l.idx_qb, iqn, E, iq, idx_heads * idx_dim, B);
             mm(l.idx_proj, cur, E, iw, idx_heads, B);
             k_scale<<<nb(B * idx_heads), 256>>>(iw, B * idx_heads, 1.0f / sqrtf((float) (idx_dim * idx_heads)));
-            k_indexer_scores<<<dim3(nb(n_max), B), 256>>>(cik, iq, iw, iscore, opt.n_ctx, pos0, idx_dim, idx_heads);
-            k_topk_select<<<B, 1024>>>(iscore, opt.n_ctx, pos0, top_k, att_idx, att_m);
-            idx = att_idx;
-            m_max = top_k;
+            idx_gemm = cub && B >= gemm_min_b && (size_t) n_max * idx_dim <= g_w_cap && (size_t) B * idx_heads * idx_dim <= g_x_cap;
+            if (idx_gemm) {
+                k_keys_to_half<<<nb((size_t) n_max * idx_dim), 256>>>(cik, idx_dim, n_max, g_w);
+                CU(cudaMemsetAsync(g_amax, 0, sizeof(unsigned)));
+                const int qc = idx_heads * idx_dim;
+                k_x_absmax<<<std::min<unsigned>(1024, nb((size_t) B * qc)), 256>>>(iq, qc, qc, B, g_amax);
+                k_x_to_half<<<nb((size_t) B * qc), 256>>>(iq, qc, qc, B, g_amax, 1.0f, g_x, g_alpha2);
+            }
+            prof("attn proj");
         }
-        k_attn_scores<<<dim3(m_max, B), n_head * 32>>>(ck, aq, idx, att_m, top_k, pos0, att_logits, m_max,
-                                                       head_dim, n_head, 1.0f / sqrtf((float) head_dim));
-        k_attn_out<<<dim3(n_head, B), 256>>>(cv, idx, att_m, top_k, pos0, att_logits, m_max, att_out,
-                                             head_dim, n_head);
+        for (int c0 = 0; c0 < B; c0 += Bset) {         // the per-query buffers hold Bset queries
+            const int Bc = std::min(Bset, B - c0), p0 = pos0 + c0;
+            const int * idx = nullptr;
+            int m_max = p0 + Bc;
+            if (sparse) {
+                const float * qc = iq + (size_t) c0 * idx_heads * idx_dim, * wc = iw + (size_t) c0 * idx_heads;
+                if (idx_gemm) {
+                    // head products as matrix products over all keys, a few queries at a time
+                    const int n_keys = p0 + Bc;
+                    const int sub = (int) std::max<size_t>(1, std::min<size_t>(Bc, g_ihs_cap / ((size_t) idx_heads * n_keys)));
+                    for (int s0 = 0; s0 < Bc; s0 += sub) {
+                        const int Bs = std::min(sub, Bc - s0), nk = p0 + s0 + Bs;
+                        const cublasStatus_t st = cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, nk, Bs * idx_heads, idx_dim, g_alpha2,
+                            g_w, CUDA_R_16F, idx_dim, g_x + (size_t) (c0 + s0) * idx_heads * idx_dim, CUDA_R_16F, idx_dim,
+                            g_zero, g_ihs, CUDA_R_32F, nk, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasGemmEx (indexer) failed: " + std::to_string((int) st));
+                        k_indexer_combine<<<dim3((nk + 255) / 256, Bs), 256>>>(g_ihs, nk, wc + (size_t) s0 * idx_heads,
+                            iscore + (size_t) s0 * opt.n_ctx, opt.n_ctx, p0 + s0, idx_heads);
+                    }
+                } else
+                k_indexer_scores<<<dim3((p0 + Bc + IDX_CHUNK - 1) / IDX_CHUNK, Bc), 256>>>(
+                    cik, qc, wc, iscore, opt.n_ctx, p0, idx_dim, idx_heads);
+                prof("attn indexer");
+                k_topk_select<<<Bc, 1024>>>(iscore, opt.n_ctx, p0, top_k, att_idx, att_m);
+                prof("attn top-k");
+                idx = att_idx;
+                m_max = top_k;
+            }
+            k_attn_scores<<<dim3(m_max, Bc), n_head * 32>>>(ck, aq + (size_t) c0 * qd, idx, att_m, top_k, p0, att_logits, m_max,
+                                                            head_dim, n_head, 1.0f / sqrtf((float) head_dim));
+            prof("attn scores");
+            k_attn_out<<<dim3(n_head, Bc), 256>>>(cv, idx, att_m, top_k, p0, att_logits, m_max, att_out + (size_t) c0 * qd,
+                                                  head_dim, n_head);
+            prof("attn out");
+        }
         mm(l.wo, att_out, qd, upd, E, B);
     }
 
@@ -647,7 +769,8 @@ struct Engine::Impl : Scratch {
                 const float w = prob[e] / wsum * w_scale;
                 const int key = il * n_expert + e;
                 used_keys.push_back(key);
-                const int slot = xc_slots ? xc_slot_of[key] : -1;
+                int slot = xc_slots ? xc_slot_of[key] : -1;
+                if (slot < 0 && fake_hits) slot = key % xc_slots;   // benchmark only: wrong weights, right cost
                 if (slot >= 0) hits.push_back({slot, t, w});
                 else miss.push_back({e, t, w});
             }
@@ -708,6 +831,14 @@ struct Engine::Impl : Scratch {
         tm.expert_calls += (uint64_t) B * n_used; tm.expert_hits += n_hit;
         // CPU pairs, grouped by expert, up to 8 tokens per group. The job only touches
         // what it captured: the sets are swapped while it runs.
+        return cpu_job_for(l, B);
+    }
+
+    // The experts in `miss` on the CPU, grouped by expert, up to 8 tokens per group; the
+    // weighted sums per token end up in h_lat. The job only touches what it captured.
+    std::function<double()> cpu_job_for(Layer & l, int B) {
+        const int nff = l.n_ff_exp;
+        const int ms = n_expert + n_lat;
         const int n_miss = (int) miss.size();
         std::sort(miss.begin(), miss.end(), [](const Miss & a, const Miss & b) { return a.e != b.e ? a.e < b.e : a.t < b.t; });
         miss_h.resize((size_t) n_miss * nff); miss_o.resize((size_t) n_miss * n_lat);
@@ -766,6 +897,259 @@ struct Engine::Impl : Scratch {
             }
             return now_ms() - t0;
         };
+    }
+
+    // ---- MoE for large batches: every expert that has tokens runs on the GPU through cuBLAS.
+    // Experts in the VRAM cache are used in place; the others are streamed from the page cache
+    // through a staging area, a wave of T_WAVE experts at a time.
+    static constexpr int T_WAVE = 16;              // experts per wave
+    int t_cpu_max = getenv("NC_TURBO_CPU") ? atoi(getenv("NC_TURBO_CPU")) : 32;   // experts with at most this many tokens run on the CPU
+    int t_pairs_cap = 0, t_wave_pairs = 0;
+    int * t_hctl = nullptr, * t_dctl = nullptr;    // pinned / device: tok[Pt] | tokpair[Pt] | wgt[Pt] (float)
+    __half * t_xh = nullptr, * t_hh = nullptr, * t_w = nullptr;
+    float * t_h = nullptr, * t_o = nullptr, * t_xinv = nullptr, * t_alpha = nullptr;
+    int * t_src = nullptr, * t_shift = nullptr;
+    // staging: a ring of buffers, filled by the uploader thread ahead of the GPU
+    static constexpr int T_RING = 4;
+    uint8_t * t_stage_h[T_RING] = {}, * t_stage_d[T_RING] = {};
+    cudaEvent_t t_used[T_RING] = {};               // the GPU has read the buffer
+    cudaStream_t t_stream = nullptr;
+    struct UpJob { const uint8_t * up, * dn; int n; int e[T_WAVE]; };
+    std::vector<UpJob> t_jobs;                     // the stream waves of the current layer, in order
+    std::thread t_thread;
+    std::mutex t_mu;
+    std::condition_variable t_cv;
+    long t_queued = 0, t_done = 0, t_consumed = 0; // job counters (all layers), guarded by t_mu
+    long t_base = 0;                               // id of t_jobs[0]
+    bool t_stop = false;
+    std::unique_ptr<ThreadPool> t_pool;
+    size_t t_raw = 0;                              // bytes of one expert (up + down), GGUF layout
+
+    bool tprof = getenv("NC_TPROF") != nullptr;    // synchronous timing of the expert waves
+    double tp_dec = 0, tp_gemm = 0, tp_gemm_host = 0; long tp_calls = 0;
+    double up_wait = 0, up_copy = 0, up_h2d = 0, up_main_wait = 0; size_t up_bytes = 0;
+    long t_copied = 0;
+    std::thread t_thread2;
+    // stage 1: page cache -> pinned buffer of the ring
+    void uploader() {
+        for (long id = 0;; ++id) {
+            UpJob job;
+            {
+                std::unique_lock<std::mutex> lk(t_mu);
+                // the pinned buffer is free once the job that used it before is on the GPU
+                t_cv.wait(lk, [&] { return t_stop || (id < t_queued && t_done >= id - T_RING + 1); });
+                if (t_stop) return;
+                job = t_jobs[id - t_base];
+            }
+            const int b = (int) (id % T_RING);
+            const double u1 = now_ms();
+            const size_t raw = t_raw, raw_up = t_raw / 2;
+            uint8_t * st = t_stage_h[b];
+            t_pool->parallel_for(job.n * 2, [&](int i) {
+                const int k = i / 2, ex = job.e[k];
+                if (i & 1) memcpy(st + k * raw + raw_up, job.dn + (size_t) ex * raw_up, raw_up);
+                else memcpy(st + k * raw, job.up + (size_t) ex * raw_up, raw_up);
+            });
+            up_copy += now_ms() - u1; up_bytes += job.n * raw;
+            { std::lock_guard<std::mutex> lk(t_mu); t_copied = id + 1; t_sizes[b] = job.n * raw; }
+            t_cv.notify_all();
+        }
+    }
+    size_t t_sizes[T_RING] = {};
+    // stage 2: pinned buffer -> device buffer of the ring
+    void uploader2() {
+        for (long id = 0;; ++id) {
+            const int b = (int) (id % T_RING);
+            size_t bytes;
+            {
+                std::unique_lock<std::mutex> lk(t_mu);
+                // the device buffer is free once the GPU has read the job that used it before
+                t_cv.wait(lk, [&] { return t_stop || (id < t_copied && t_consumed >= id - T_RING + 1); });
+                if (t_stop) return;
+                bytes = t_sizes[b];
+            }
+            const double u0 = now_ms();
+            if (id >= T_RING) cudaEventSynchronize(t_used[b]);
+            const double u2 = now_ms();
+            cudaMemcpyAsync(t_stage_d[b], t_stage_h[b], bytes, cudaMemcpyHostToDevice, t_stream);
+            cudaStreamSynchronize(t_stream);
+            up_wait += u2 - u0; up_h2d += now_ms() - u2;
+            { std::lock_guard<std::mutex> lk(t_mu); t_done = id + 1; }
+            t_cv.notify_all();
+        }
+    }
+
+    std::vector<int> t_re; std::vector<float> t_rw;   // routing of the batch: expert and weight per (token, k)
+
+    void turbo_init() {
+        const size_t Pt = (size_t) Bcap * n_used;
+        t_pairs_cap = (int) Pt;
+        t_wave_pairs = (int) std::min<size_t>(Pt, 8192);
+        t_raw = (size_t) 2 * xc_nff * (n_lat / 32) * 17;
+        t_hctl = pinned<int>(3 * Pt); t_dctl = dalloc<int>(3 * Pt);
+        t_xh = dalloc<__half>(Pt * n_lat); t_o = dalloc<float>(Pt * n_lat);
+        t_h = dalloc<float>((size_t) t_wave_pairs * xc_nff); t_hh = dalloc<__half>((size_t) t_wave_pairs * xc_nff);
+        t_w = dalloc<__half>((size_t) T_WAVE * 2 * xc_nff * n_lat);
+        t_xinv = dalloc<float>(1); t_alpha = dalloc<float>(2 * T_WAVE);
+        t_src = dalloc<int>(T_WAVE); t_shift = dalloc<int>(2 * T_WAVE);
+        for (int b = 0; b < T_RING; ++b) {
+            t_stage_h[b] = pinned<uint8_t>(T_WAVE * t_raw); t_stage_d[b] = dalloc<uint8_t>(T_WAVE * t_raw);
+            CU(cudaEventCreateWithFlags(&t_used[b], cudaEventDisableTiming));
+        }
+        CU(cudaStreamCreate(&t_stream));
+        t_pool = std::make_unique<ThreadPool>(3);
+        t_thread = std::thread([this] { uploader(); });
+        t_thread2 = std::thread([this] { uploader2(); });
+        t_re.resize(Pt); t_rw.resize(Pt);
+    }
+
+    void moe_turbo(Layer & l, int B) {
+        const int il = (int) (&l - layers.data());
+        const int nff = l.n_ff_exp;
+        const int ms = n_expert + n_lat;
+        mm(l.gate_inp, routed, E, moe_logits, ms, B);
+        mm(l.latent_down, routed, E, moe_logits + n_expert, ms, B);
+        mm(l.up_shexp, cur, E, sh_h, nff, B);
+        k_relu_sqr<<<nb((size_t) B * nff), 256>>>(sh_h, B * nff, clamp);
+        mm(l.down_shexp, sh_h, nff, sh_o, E, B);
+        prof("moe dense");
+        CU(cudaMemcpy(h_moe, moe_logits, (size_t) B * ms * sizeof(float), cudaMemcpyDeviceToHost));
+
+        // routing on the host, tokens split over the threads
+        const float * hm = h_moe; const float * pb = l.exp_probs_b;
+        int * re = t_re.data(); float * rw = t_rw.data();
+        const int ne = n_expert, nu = n_used; const float wsc = w_scale;
+        pool.parallel_for(B, [&](int t) {
+            const float * lg = hm + (size_t) t * ms;
+            float prob[512], sel[512];
+            int order[512];
+            for (int e = 0; e < ne; ++e) { prob[e] = 1.0f / (1.0f + expf(-lg[e])); sel[e] = prob[e] + pb[e]; order[e] = e; }
+            std::partial_sort(order, order + nu, order + ne, [&](int a, int b) { return sel[a] > sel[b]; });
+            float wsum = 0.0f;
+            for (int i = 0; i < nu; ++i) wsum += prob[order[i]];
+            wsum = std::max(wsum, 6.103515625e-5f);
+            for (int i = 0; i < nu; ++i) { re[t * nu + i] = order[i]; rw[t * nu + i] = prob[order[i]] / wsum * wsc; }
+        });
+        // pairs sorted by expert
+        const int Pn = B * n_used;
+        int cnt[513] = {0}, off[513];
+        for (int i = 0; i < Pn; ++i) ++cnt[re[i]];
+        off[0] = 0;
+        for (int e = 0; e < n_expert; ++e) off[e + 1] = off[e] + cnt[e];
+        int * h_tok = t_hctl, * h_tokpair = t_hctl + t_pairs_cap; float * h_w = (float *) (t_hctl + 2 * (size_t) t_pairs_cap);
+        // experts with few tokens that are not in VRAM go to the CPU: a transfer and two tiny
+        // matrix products cost more than reading the expert once
+        bool on_cpu[512];
+        miss.clear();
+        for (int e = 0; e < n_expert; ++e)
+            on_cpu[e] = cnt[e] > 0 && cnt[e] <= t_cpu_max && !(xc_slots && xc_slot_of[il * n_expert + e] >= 0);
+        {
+            int fill[512];
+            for (int e = 0; e < n_expert; ++e) fill[e] = off[e];
+            for (int i = 0; i < Pn; ++i) {
+                const int p = fill[re[i]]++;
+                h_tok[p] = i / n_used; h_w[p] = rw[i]; h_tokpair[i] = p;
+                if (on_cpu[re[i]]) { miss.push_back({re[i], i / n_used, rw[i]}); h_tokpair[i] = -1; }
+            }
+        }
+        std::future<double> cpu_fut = std::async(std::launch::async, cpu_job_for(l, B));
+        CU(cudaMemcpy(t_dctl, t_hctl, (size_t) 3 * t_pairs_cap * sizeof(int), cudaMemcpyHostToDevice));
+        const int * d_tok = t_dctl, * d_tokpair = t_dctl + t_pairs_cap; const float * d_w = (const float *) (t_dctl + 2 * (size_t) t_pairs_cap);
+        prof("moe route");
+
+        // the latent of every pair as fp16
+        const float * lat = moe_logits + n_expert;
+        CU(cudaMemsetAsync(g_amax, 0, sizeof(unsigned)));
+        k_x_absmax<<<std::min<unsigned>(1024, nb((size_t) B * n_lat)), 256>>>(lat, ms, n_lat, B, g_amax);
+        k_gather_half<<<nb((size_t) Pn * n_lat), 256>>>(lat, ms, n_lat, d_tok, Pn, g_amax, t_xh, t_xinv);
+
+        const int nbm = nff * (n_lat / 32);
+        const size_t wsz = (size_t) nff * n_lat;              // halves per matrix
+        const size_t raw_up = t_raw / 2;
+        // plan the layer's waves: up to T_WAVE experts and t_wave_pairs pairs each
+        struct Seg { int first, n; };
+        struct Wave { Seg segs[T_WAVE]; int src[T_WAVE]; int n_seg = 0, pairs = 0; long job = -1; };
+        std::vector<Wave> waves;
+        std::vector<UpJob> jobs;
+        uint64_t hits = 0;
+        for (int e = 0, done = 0; e < n_expert;) {            // done: pairs of expert e already planned
+            Wave w; UpJob j{l.up_exps, l.down_exps, 0, {}};
+            while (e < n_expert && w.n_seg < T_WAVE && w.pairs < t_wave_pairs) {
+                if (cnt[e] == 0 || on_cpu[e]) {
+                    if (cnt[e] && !xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e];
+                    ++e; continue;
+                }
+                const int take = std::min(cnt[e] - done, t_wave_pairs - w.pairs);
+                const int slot = xc_slots ? xc_slot_of[il * n_expert + e] : -1;
+                if (slot >= 0) { w.src[w.n_seg] = slot; hits += take; }
+                else { w.src[w.n_seg] = -1 - j.n; j.e[j.n++] = e; }
+                w.segs[w.n_seg++] = {off[e] + done, take};
+                w.pairs += take; done += take;
+                if (done == cnt[e]) { if (!xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e]; ++e; done = 0; }
+            }
+            if (w.n_seg == 0) break;
+            if (j.n) { w.job = (long) jobs.size(); jobs.push_back(j); tm.expert_uploads += j.n; }
+            waves.push_back(w);
+        }
+        long base;
+        {
+            std::lock_guard<std::mutex> lk(t_mu);
+            base = t_base = t_queued;
+            t_jobs.swap(jobs);
+            t_queued += (long) t_jobs.size();
+        }
+        t_cv.notify_all();
+        for (const Wave & w : waves) {
+            const uint8_t * stage = t_stage_d[0];
+            int ring = -1;
+            if (w.job >= 0) {
+                const long id = base + w.job;
+                const double w0 = now_ms();
+                std::unique_lock<std::mutex> lk(t_mu);
+                t_cv.wait(lk, [&] { return t_done > id; });
+                up_main_wait += now_ms() - w0;
+                ring = (int) (id % T_RING);
+                stage = t_stage_d[ring];
+            }
+            CU(cudaMemcpy(t_src, w.src, w.n_seg * sizeof(int), cudaMemcpyHostToDevice));
+            k_exp_scale<<<w.n_seg, 256>>>(xc_pool, xc_slot_bytes, stage, t_raw, raw_up, t_src, nbm, t_xinv, t_shift, t_alpha);
+            k_exp_to_half<<<dim3(nb(2 * (size_t) nbm), w.n_seg), 256>>>(xc_pool, xc_slot_bytes, stage, t_raw, raw_up, t_src, nbm, t_shift, t_w);
+            if (ring >= 0) {
+                CU(cudaEventRecord(t_used[ring], 0));
+                { std::lock_guard<std::mutex> lk(t_mu); ++t_consumed; }
+                t_cv.notify_all();
+            }
+            const double g0 = now_ms();
+            if (tprof) { cudaDeviceSynchronize(); tp_dec += now_ms() - g0; }
+            const double g1 = now_ms();
+            int lo = 0;
+            for (int i = 0; i < w.n_seg; ++i) {               // h = W_up x
+                const Seg & sg = w.segs[i];
+                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, nff, sg.n, n_lat, t_alpha + 2 * i, t_w + (size_t) 2 * i * wsz, CUDA_R_16F, n_lat,
+                             t_xh + (size_t) sg.first * n_lat, CUDA_R_16F, n_lat, g_zero, t_h + (size_t) lo * nff, CUDA_R_32F, nff,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                lo += sg.n;
+            }
+            k_act_half<<<nb((size_t) w.pairs * nff), 256>>>(t_h, (size_t) w.pairs * nff, clamp, t_hh);
+            lo = 0;
+            for (int i = 0; i < w.n_seg; ++i) {               // out = W_down act(h)
+                const Seg & sg = w.segs[i];
+                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, n_lat, sg.n, nff, t_alpha + 2 * i + 1, t_w + ((size_t) 2 * i + 1) * wsz, CUDA_R_16F, nff,
+                             t_hh + (size_t) lo * nff, CUDA_R_16F, nff, g_zero, t_o + (size_t) sg.first * n_lat, CUDA_R_32F, n_lat,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                lo += sg.n;
+            }
+            tp_gemm_host += now_ms() - g1; tp_calls += 2 * w.n_seg;
+            if (tprof) { cudaDeviceSynchronize(); tp_gemm += now_ms() - g1; }
+        }
+        tm.expert_calls += (uint64_t) Pn; tm.expert_hits += hits;
+        tm.expert_ms += cpu_fut.get();
+        CU(cudaMemcpy(d_miss, h_lat, (size_t) B * n_lat * sizeof(float), cudaMemcpyHostToDevice));
+        k_exp_combine<<<dim3(nb(n_lat), B), 256>>>(lat_out, d_miss, t_o, d_tokpair, n_used, n_lat, d_w);
+        prof("moe gpu exp");
+        k_rms_norm<<<B, 256>>>(lat_out, l.routed_norm, lat_n, n_lat, rms_eps);
+        mm(l.latent_up, lat_n, n_lat, upd, E, B);
+        k_add<<<nb((size_t) B * E), 256>>>(upd, sh_o, B * E);
     }
 
     void moe_back(Layer & l, int B, double cpu_ms) {
@@ -920,6 +1304,14 @@ struct Engine::Impl : Scratch {
         memcpy(l_next, spec_logits.data(), (size_t) V * sizeof(float));
         memcpy(l_guess, spec_logits.data() + V, (size_t) V * sizeof(float));
     }
+    // benchmark only: pretend the context already holds `pos` tokens (cache contents undefined)
+    void debug_jump(int pos) {
+        const int d = pos - n_pos;
+        if (d <= 0 || pos + 8 > opt.n_ctx) return;
+        n_pos += d; mtp_pos += d; if (hb_first >= 0) hb_first += d;
+        hist.resize(n_pos, 0);
+    }
+
     void reject() {
         for (auto & l : layers) {
             if (!l.recr) continue;
@@ -955,12 +1347,13 @@ struct Engine::Impl : Scratch {
         const double t_start = now_ms();
         const double e0 = tm.expert_ms;
         xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
-        const bool piped = has_other && (B > Bset || (B >= 32 && !dump && !profile));
+        const bool turbo = turbo_min && B >= turbo_min && !dump;
+        const bool piped = !turbo && has_other && (B > Bset || (B >= 32 && !dump && !profile));
         // the MTP head ran ahead on a token that is not the one coming now: its position is redone
         if (has_mtp && mtp_pos > n_pos && tokens[0] != mtp_ahead) mtp_pos = n_pos;
         hb_shift();
         if (!piped) {
-            if (B > Bset) throw std::runtime_error("batch too large for one set");
+            if (B > (turbo ? Bcap : Bset)) throw std::runtime_error("batch too large for one set");
             use(0);
             embed(tokens, B, n_pos);
             if (dump) dumps.assign(n_layer, {});
@@ -968,7 +1361,11 @@ struct Engine::Impl : Scratch {
             for (int il = 0; il < n_layer; ++il) {
                 Layer & l = layers[il];
                 layer_mixer(l);
-                if (l.n_ff_exp) {
+                if (l.n_ff_exp && turbo) {
+                    moe_turbo(l, B);
+                    prof("moe tail");
+                    write(l.hc_ffn_mix, l.hc_ffn_write, upd, B);
+                } else if (l.n_ff_exp) {
                     const auto job = moe_front(l, B);
                     layer_moe_finish(l, job());
                 } else if (l.n_ff) {
@@ -1024,8 +1421,10 @@ struct Engine::Impl : Scratch {
 
     // logits_last: [V] of the final token; logits_all: [n][V]
     void decode(const int32_t * tokens, int n, float * logits_last, float * logits_all) {
-        for (int i = 0; i < n; i += Bmax) {
-            const int B = std::min(Bmax, n - i);
+        const int small = has_other ? 2 * Bset : Bset;      // the pipelined batch
+        for (int i = 0, B; i < n; i += B) {
+            const int rem = n - i;
+            B = turbo_min && rem >= turbo_min ? std::min(Bmax, rem) : std::min(small, rem);
             const bool last = i + B == n;
             forward(tokens + i, B, last ? logits_last : nullptr, logits_all ? logits_all + (size_t) i * V : nullptr);
             if (B > 1) mtp_catch_up();     // prefill; single tokens are caught up by the next draft()
@@ -1096,6 +1495,7 @@ bool Engine::has_mtp() const { return p_->has_mtp; }
 int32_t Engine::draft(int32_t next) { return p_->draft(next); }
 void Engine::decode_spec(int32_t next, int32_t guess, float * a, float * b) { p_->decode_spec(next, guess, a, b); }
 void Engine::reject() { p_->reject(); }
+void Engine::debug_jump(int pos) { p_->debug_jump(pos); }
 bool Engine::rollback() { return p_->rollback(); }
 int Engine::checkpoint_pos() const { return p_->ck_pos; }
 int Engine::n_ctx() const { return p_->opt.n_ctx; }

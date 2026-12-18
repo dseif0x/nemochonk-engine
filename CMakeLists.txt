@@ -19,7 +19,9 @@ target_compile_options(nc-core PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=${NC_MARCH} -Wall -Wextra>
   $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
 find_package(Threads REQUIRED)
-target_link_libraries(nc-core PUBLIC Threads::Threads)
+find_package(CUDAToolkit REQUIRED)
+# cuBLAS for the large matrix products of prefill, linked statically like the CUDA runtime
+target_link_libraries(nc-core PUBLIC Threads::Threads CUDA::cublas_static)
 
 add_executable(nc-run src/main.cpp)
 target_link_libraries(nc-run PRIVATE nc-core)

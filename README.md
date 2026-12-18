@@ -20,6 +20,7 @@ long context.
 | FP8 E4M3 dense weights (the format the model was trained for) | done |
 | Batched prefill (pipelined halves, experts grouped per batch), GPU top-k for the sparse attention | done |
 | 8-bit KV cache: 256K context in 1.7 GB of VRAM | done |
+| Large-batch prefill on the tensor cores (cuBLAS fp16 products for dense layers, experts and the indexer) | done |
 | Tokenizer (tekken BPE), token-for-token equal to llama.cpp | done |
 | Chat template, rendered to token ids in C++ | done |
 | OpenAI-compatible server with prompt reuse across turns | done |
@@ -33,13 +34,32 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 |---|---|---|
 | Generation, short context | 50 tok/s with speculation, 43 without (44 and 41 in fresh chats through the server) | 20.5 tok/s |
 | Generation at 29K context | 34 tok/s | 1.3 tok/s at 26K |
-| Prefill (batch 256) | 245 tok/s (262 at batch 512) | 294 tok/s |
+| Prefill, 4,096-token prompt | 900 tok/s | 294 tok/s |
+| Prefill, 29K-token prompt | 770 tok/s | |
+| Prefill of 4,096 tokens at position 250,000 | 660 tok/s | |
 | VRAM | 11.5 GB (4.3 dense, 6.6 expert cache) | 11.4 GB |
 
-Prefill: the batch is split in two halves that run one behind the other, so the
-CPU computes one half's uncached experts while the GPU runs the other half's
-mixers. Within a half, every expert's weights are read once for all its tokens.
-What is left is memory bandwidth: a batch touches most of the 50 GB of experts.
+Prefill runs up to 4,096 tokens as one batch (`--batch`). At that size nearly
+every expert of a layer is used by some token, so the work turns into ordinary
+matrix products, and those go to the tensor cores:
+
+- Dense layers: FP8 weights and activations are expanded to fp16 with a
+  power-of-two scale and multiplied with cuBLAS.
+- Experts: the tokens are sorted by expert. Experts that are not in VRAM are
+  streamed from the page cache through pinned buffers (two threads, about
+  15 GB/s), expanded from MXFP4 to fp16 on the GPU and run as one product per
+  expert. Experts with few tokens that are not in VRAM run on the CPU meanwhile.
+- Sparse attention: indexer scores are a product of the queries with all keys;
+  the top-k is a radix select per query.
+
+Batches below 1,024 tokens use the older path: two halves that run one behind
+the other, so the CPU computes one half's uncached experts while the GPU runs
+the other half's mixers.
+
+What limits it: one batch still moves 20 to 45 GB of expert weights from RAM to
+the card, and the card's fp16 peak (about 110 TFLOPS measured) puts the ceiling
+for this model near 12,000 tok/s. `NC_TURBO_MIN=0` turns the large-batch path
+off, `NC_GEMM_MIN_B=0` cuBLAS altogether.
 
 How the speed came about, each step measured on a 1,600-token text:
 
@@ -84,7 +104,7 @@ Per token, 10 of 512 experts run in each of the 28 MoE layers.
 cmake -B build -G Ninja && cmake --build build
 ```
 
-Needs CUDA 12+ and a CPU with AVX-512. `-DNC_CUDA_ARCH` and `-DNC_MARCH` change
+Needs CUDA 12+ with cuBLAS (linked statically) and a CPU with AVX-512. `-DNC_CUDA_ARCH` and `-DNC_MARCH` change
 the targets. The model is the llama.cpp GGUF made with
 `convert_hf_to_gguf.py --mistral-format --outtype bf16` (MXFP4 experts are kept).
 
@@ -129,7 +149,7 @@ preloading; it is just not updated at exit.
 - `--hot-file` remembers which experts were hot; they are back in VRAM 0.6 s
   after the next start. Without it the first few hundred tokens run slower.
 - Options: `--ctx N` (each 1,000 tokens of context cost about 6 MB of VRAM, taken
-  from the expert cache), `--batch N`, `--threads N`, `--alias name`,
+  from the expert cache), `--batch N` (prefill batch, default 4096; scratch memory for it comes out of the expert cache, `--batch 256` gives the cache about 2 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`,
   `--api-key k` (or `NC_API_KEY`, or `--api-key-file f`: first line of the file), `--reasoning-effort low|high|max` (default for
   requests that do not say), `--expert-cache-mb N`, `--no-spec` (no speculative decoding), `--bf16`.
 - `timings.draft_n` and `timings.draft_n_accepted` in the response count the guesses.
@@ -142,7 +162,7 @@ Token ids in, token ids out, for benchmarks and checks:
 ./build/nc-run -m model.gguf --tokens 1,2599,9056 --gen 32
 ```
 
-Options: `--tokens-file f`, `--batch N` (prefill batch, default 256), `--ctx N`,
+Options: `--tokens-file f`, `--batch N` (prefill batch, default 4096), `--ctx N`, `--kv-f32`,
 `--threads N` (physical cores), `--expert-cache-mb N` (0 turns the VRAM cache off),
 `--hot-file f`, `--spec` (generate with speculative decoding), `--no-mtp` (do not load
 the MTP layer), `--bf16`, `--bf16-head`, `--dump-logits f`, `--dump-layers f`.
@@ -169,6 +189,9 @@ logits, the residual streams per layer and the MoE intermediates; `tools/compare
   20 KB. Against the fp32 cache (`--kv-f32`) on 4,096 tokens: same top token at
   99 % of the positions, KL 0.001, perplexity 3.751 against 3.735 where the
   sparse attention is active.
+- Large-batch prefill (fp16 products) against the small-batch path (fp32) on
+  4,096 tokens: same top token at 99.1 % of the positions, KL 0.0006, perplexity
+  4.547 against 4.553.
 - Tokenizer: identical ids to `llama-tokenize` on 150,000 tokens of prose, code
   and an edge-case file (numbers, mixed case, scripts, emoji, whitespace runs).
 - Chat template: `tools/template_check.py` renders requests with the original

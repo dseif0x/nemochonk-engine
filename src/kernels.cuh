@@ -119,6 +119,44 @@ __device__ __forceinline__ float fp8_val(uint32_t b) {
     return __uint_as_float(bits | ((b & 0x80u) << 24));
 }
 
+// ---- fp16 copies for cuBLAS (tensor cores). Weights and activations are scaled by a power of
+// two so that their largest value sits near 2^7: nothing overflows, small values keep 11 bits.
+// kind: 0 = FP8 blocks, 1 = bf16, 2 = fp32
+__device__ __forceinline__ float w_val(const void * p, const uint8_t * ex, int kind, size_t i) {
+    if (kind == 0) return fp8_val(((const uint8_t *) p)[i]) * __uint_as_float((uint32_t) ex[i >> 5] << 23);
+    if (kind == 1) return bf16_to_f32(((const uint16_t *) p)[i]);
+    return ((const float *) p)[i];
+}
+__global__ void k_w_absmax(const void * p, const uint8_t * ex, int kind, size_t n, unsigned * out) {
+    float m = 0.0f;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        m = fmaxf(m, fabsf(w_val(p, ex, kind, i)));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));
+}
+__global__ void k_w_to_half(const void * p, const uint8_t * ex, int kind, size_t n, float scale, __half * out) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2half(w_val(p, ex, kind, i) * scale);
+}
+__global__ void k_x_absmax(const float * __restrict__ x, int xs, int cols, int B, unsigned * out) {
+    const size_t n = (size_t) B * cols;
+    float m = 0.0f;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        m = fmaxf(m, fabsf(x[(i / cols) * xs + i % cols]));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));
+}
+// out[B][cols] = half(x * s) with s = 2^(7 - exponent of the largest |x|); alpha = w_inv / s
+__global__ void k_x_to_half(const float * __restrict__ x, int xs, int cols, int B, const unsigned * amax,
+                            float w_inv, __half * __restrict__ out, float * alpha) {
+    const float m = __uint_as_float(*amax);
+    const int e = (m > 0.0f && m < 3.0e38f) ? (int) ((__float_as_uint(m) >> 23) & 0xff) - 127 : 7;
+    const float s = __uint_as_float((uint32_t) (127 + 7 - e) << 23);
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == 0) *alpha = w_inv * __uint_as_float((uint32_t) (127 - 7 + e) << 23);
+    if (i < (size_t) B * cols) out[i] = __float2half(x[(i / cols) * xs + i % cols] * s);
+}
+
 // Quantize bf16 rows to FP8 blocks. One thread per block of 32 weights.
 __global__ void k_bf16_to_fp8(const uint16_t * __restrict__ W, uint8_t * __restrict__ Q, uint8_t * __restrict__ ex,
                               size_t n_blocks) {
@@ -428,33 +466,71 @@ __global__ void k_q8_store(const float * __restrict__ src, int8_t * __restrict__
 // Query t of the batch sits at position pos0 + t and sees positions 0 .. pos0 + t.
 //
 // Lightning indexer: score[t][p] = sum_h relu(q[t][h] . k_p) * w[t][h]
+// One block per (chunk of IDX_CHUNK positions, query): the query (heads x dim) sits in shared
+// memory, every thread walks its positions with the key in registers.
+#define IDX_CHUNK 1024
 __global__ void k_indexer_scores(KVStore keys, const float * __restrict__ q,
                                  const float * __restrict__ w, float * __restrict__ score, int ss,
                                  int pos0, int dim, int heads) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float sq[8 * 128];
+    __shared__ float sw[8];
     const int t = blockIdx.y;
-    if (p > pos0 + t) return;
-    const float * qt = q + (size_t) t * heads * dim;
-    float s = 0.0f;
-    if (keys.q) {
-        const int8_t * kp = keys.q + (size_t) p * dim;
-        for (int h = 0; h < heads; ++h) {
-            float d = 0.0f;
+    const int n = pos0 + t + 1;                           // positions this query sees
+    const int base = blockIdx.x * IDX_CHUNK;
+    if (base >= n) return;
+    for (int i = threadIdx.x; i < heads * dim; i += blockDim.x) sq[i] = q[(size_t) t * heads * dim + i];
+    if (threadIdx.x < heads) sw[threadIdx.x] = w[t * heads + threadIdx.x];
+    __syncthreads();
+    const int end = min(base + IDX_CHUNK, n);
+    for (int p = base + threadIdx.x; p < end; p += blockDim.x) {
+        float d[8];
+        for (int h = 0; h < heads; ++h) d[h] = 0.0f;
+        if (keys.q) {
+            const uint32_t * kp = (const uint32_t *) (keys.q + (size_t) p * dim);
             for (int b = 0; b < (dim >> 5); ++b) {
-                float part = 0.0f;
-                for (int i = b * 32; i < b * 32 + 32; ++i) part += qt[h * dim + i] * (float) kp[i];
-                d += part * kv_scale(keys, p, dim, b);
+                float part[8];
+                for (int h = 0; h < heads; ++h) part[h] = 0.0f;
+                for (int u = 0; u < 8; ++u) {
+                    const uint32_t word = kp[b * 8 + u];
+                    for (int c = 0; c < 4; ++c) {
+                        const float kv = (float) (int8_t) (word >> (8 * c));
+                        const int i = b * 32 + u * 4 + c;
+                        for (int h = 0; h < heads; ++h) part[h] += sq[h * dim + i] * kv;
+                    }
+                }
+                const float sc = kv_scale(keys, p, dim, b);
+                for (int h = 0; h < heads; ++h) d[h] += part[h] * sc;
             }
-            s += fmaxf(d, 0.0f) * w[t * heads + h];
+        } else {
+            const float * kp = keys.f + (size_t) p * dim;
+            for (int i = 0; i < dim; ++i) {
+                const float kv = kp[i];
+                for (int h = 0; h < heads; ++h) d[h] += sq[h * dim + i] * kv;
+            }
         }
-    } else {
-        const float * kp = keys.f + (size_t) p * dim;
-        for (int h = 0; h < heads; ++h) {
-            float d = 0.0f;
-            for (int i = 0; i < dim; ++i) d += qt[h * dim + i] * kp[i];
-            s += fmaxf(d, 0.0f) * w[t * heads + h];
-        }
+        float s = 0.0f;
+        for (int h = 0; h < heads; ++h) s += fmaxf(d[h], 0.0f) * sw[h];
+        score[(size_t) t * ss + p] = s;
     }
+}
+
+// The same scores through a matrix product: keys as fp16 rows for the product ...
+__global__ void k_keys_to_half(KVStore keys, int dim, int n, __half * __restrict__ out) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) n * dim) return;
+    if (keys.q) {
+        const size_t p = i / dim; const int c = (int) (i % dim);
+        out[i] = __float2half((float) keys.q[i] * kv_scale(keys, p, dim, c >> 5));
+    } else out[i] = __float2half(keys.f[i]);
+}
+// ... and the head products hs [queries * heads][ld] folded into score[t][p].
+__global__ void k_indexer_combine(const float * __restrict__ hs, int ld, const float * __restrict__ w,
+                                  float * __restrict__ score, int ss, int pos0, int heads) {
+    const int t = blockIdx.y;
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p > pos0 + t) return;
+    float s = 0.0f;
+    for (int h = 0; h < heads; ++h) s += fmaxf(hs[(size_t) (t * heads + h) * ld + p], 0.0f) * w[t * heads + h];
     score[(size_t) t * ss + p] = s;
 }
 
@@ -468,7 +544,8 @@ __device__ __forceinline__ uint32_t float_key(float f) {   // order-preserving
 // idx: [B][k]; m[t] = number of selected positions (all of them if n <= k).
 __global__ void k_topk_select(const float * __restrict__ score, int ss, int pos0, int k,
                               int * __restrict__ idx, int * __restrict__ m) {
-    __shared__ int shi[32];
+    __shared__ int hist[4096];
+    __shared__ uint32_t sel[2];   // key prefix so far, rank still wanted within it
     __shared__ int gt_off[1025];
     __shared__ int eq_off[1025];
     const int t = blockIdx.x, tid = threadIdx.x, T = blockDim.x;
@@ -482,12 +559,31 @@ __global__ void k_topk_select(const float * __restrict__ score, int ss, int pos0
         if (tid == 0) m[t] = n;
         return;
     }
-    uint32_t thr = 0;   // the largest key with count(key >= thr) >= k
-    for (int bit = 31; bit >= 0; --bit) {
-        const uint32_t cand = thr | (1u << bit);
-        int c = 0;
-        for (int j = lo; j < hi; ++j) c += float_key(s[j]) >= cand;
-        if (block_sum_i(c, shi) >= k) thr = cand;
+    if (tid == 0) { sel[0] = 0; sel[1] = k; }
+    __syncthreads();
+    // thr = the largest key with count(key >= thr) >= k: radix select, 12 + 12 + 8 bits
+    uint32_t thr = 0;
+    {
+        const int shift[3] = {20, 8, 0}, bins[3] = {4096, 4096, 256};
+        for (int pass = 0; pass < 3; ++pass) {
+            const int sh = shift[pass], nbin = bins[pass];
+            for (int i = tid; i < nbin; i += T) hist[i] = 0;
+            __syncthreads();
+            const uint32_t pre = sel[0], himask = pass == 0 ? 0u : ~((1u << (sh + (pass == 1 ? 12 : 8))) - 1u);
+            for (int j = lo; j < hi; ++j) {
+                const uint32_t key = float_key(s[j]);
+                if ((key & himask) == pre) atomicAdd(&hist[(key >> sh) & (nbin - 1)], 1);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int need = sel[1], b = nbin - 1;
+                while (b > 0 && hist[b] < need) { need -= hist[b]; --b; }
+                sel[0] = pre | ((uint32_t) b << sh);
+                sel[1] = need;
+            }
+            __syncthreads();
+        }
+        thr = sel[0];
     }
     int gt = 0, eq = 0;
     for (int j = lo; j < hi; ++j) {
@@ -673,17 +769,107 @@ __global__ void k_mxfp4_mm(const uint8_t * __restrict__ pool, const int * __rest
 }
 
 // out[t][j] = base[t][j] + sum of parts[p][j] over the token's pairs p = tokpair[t][0..n_used) (-1: none)
+// base may be null (zero); wgt: optional weight per pair
 __global__ void k_exp_combine(float * __restrict__ out, const float * __restrict__ base,
-                              const float * __restrict__ parts, const int * __restrict__ tokpair, int n_used, int n) {
+                              const float * __restrict__ parts, const int * __restrict__ tokpair, int n_used, int n,
+                              const float * __restrict__ wgt = nullptr) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= n) return;
-    float v = base[(size_t) t * n + j];
+    float v = base ? base[(size_t) t * n + j] : 0.0f;
     for (int i = 0; i < n_used; ++i) {
         const int p = tokpair[t * n_used + i];
-        if (p >= 0) v += parts[(size_t) p * n + j];
+        if (p >= 0) v += (wgt ? wgt[p] : 1.0f) * parts[(size_t) p * n + j];
     }
     out[(size_t) t * n + j] = v;
+}
+
+// ---------------------------------------------------------------- experts through cuBLAS
+// Large batches: an expert's 4-bit weights are expanded to fp16 and its tokens go through two
+// matrix products on the tensor cores.
+
+// out[p] = half(x[tok[p]] * s), s as in k_x_to_half; *xinv = 1 / s
+__global__ void k_gather_half(const float * __restrict__ x, int xs, int cols, const int * __restrict__ tok, int n_pairs,
+                              const unsigned * amax, __half * __restrict__ out, float * xinv) {
+    const float m = __uint_as_float(*amax);
+    const int e = (m > 0.0f && m < 3.0e38f) ? (int) ((__float_as_uint(m) >> 23) & 0xff) - 127 : 7;
+    const float s = __uint_as_float((uint32_t) (127 + 7 - e) << 23);
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == 0) *xinv = __uint_as_float((uint32_t) (127 - 7 + e) << 23);
+    if (i < (size_t) n_pairs * cols) out[i] = __float2half(x[(size_t) tok[i / cols] * xs + i % cols] * s);
+}
+
+// Where expert g of a wave lives: src[g] >= 0: cache slot (repacked layout: nibbles, then
+// exponents); src[g] < 0: entry -1 - src[g] of the staging area (GGUF layout: 17-byte blocks).
+// Both hold the up matrix at 0 and the down matrix at down_off; nbm = blocks per matrix.
+__device__ __forceinline__ const uint8_t * exp_base(const uint8_t * pool, size_t slot_bytes, const uint8_t * stage, size_t raw_bytes, int src) {
+    return src >= 0 ? pool + (size_t) src * slot_bytes : stage + (size_t) (-1 - src) * raw_bytes;
+}
+
+// Per expert and matrix: the power of two that brings the largest weight below 2^8.
+// shifts[g][2]; alpha[g][0] = xinv * 2^-shift_up, alpha[g][1] = 2^-shift_down
+__global__ void k_exp_scale(const uint8_t * pool, size_t slot_bytes, const uint8_t * stage, size_t raw_bytes, size_t down_off,
+                            const int * __restrict__ src, int nbm, const float * xinv, int * shifts, float * alpha) {
+    __shared__ unsigned emax[2];
+    const int g = blockIdx.x;
+    if (threadIdx.x < 2) emax[threadIdx.x] = 0;
+    __syncthreads();
+    const uint8_t * base = exp_base(pool, slot_bytes, stage, raw_bytes, src[g]);
+    const bool raw = src[g] < 0;
+    for (int mat = 0; mat < 2; ++mat) {
+        const uint8_t * M = base + (mat ? down_off : 0);
+        unsigned m = 0;
+        for (int b = threadIdx.x; b < nbm; b += blockDim.x) m = max(m, (unsigned) (raw ? M[(size_t) b * 17] : M[(size_t) nbm * 16 + b]));
+        atomicMax(&emax[mat], m);
+    }
+    __syncthreads();
+    if (threadIdx.x < 2) {
+        const int sh = 131 - (int) emax[threadIdx.x];          // value < 2^(e - 128 + 4)
+        shifts[g * 2 + threadIdx.x] = sh;
+        alpha[g * 2 + threadIdx.x] = scalbnf(threadIdx.x ? 1.0f : *xinv, -sh);
+    }
+}
+
+// out[g][2][rows][cols] as fp16, weights times 2^shift. One thread per block of 32 weights:
+// the 16 possible values of the block as fp16 in a table, nibbles read and halves written by words.
+__global__ void k_exp_to_half(const uint8_t * pool, size_t slot_bytes, const uint8_t * stage, size_t raw_bytes, size_t down_off,
+                              const int * __restrict__ src, int nbm, const int * __restrict__ shifts, __half * __restrict__ out) {
+    const int g = blockIdx.y;
+    const int bi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= 2 * nbm) return;
+    const int mat = bi >= nbm, b = bi - mat * nbm;
+    const uint8_t * M = exp_base(pool, slot_bytes, stage, raw_bytes, src[g]) + (mat ? down_off : 0);
+    const bool raw = src[g] < 0;
+    const unsigned e = raw ? M[(size_t) b * 17] : M[(size_t) nbm * 16 + b];
+    const float sc = scalbnf(1.0f, (int) e - 128 + shifts[g * 2 + mat]);
+    uint16_t lut[16];
+    for (int v = 0; v < 16; ++v) lut[v] = __half_as_ushort(__float2half(mxfp4_val(v) * sc));
+    uint32_t w[4];
+    if (raw) {
+        const uint8_t * nib = M + (size_t) b * 17 + 1;              // unaligned
+        for (int k = 0; k < 4; ++k)
+            w[k] = (uint32_t) nib[4 * k] | ((uint32_t) nib[4 * k + 1] << 8) | ((uint32_t) nib[4 * k + 2] << 16) | ((uint32_t) nib[4 * k + 3] << 24);
+    } else {
+        const uint32_t * nib = (const uint32_t *) (M + (size_t) b * 16);
+        for (int k = 0; k < 4; ++k) w[k] = nib[k];
+    }
+    // byte j: weight j (low nibble) and weight j + 16 (high nibble)
+    uint64_t * o = (uint64_t *) (out + ((size_t) g * 2 + mat) * nbm * 32 + (size_t) b * 32);
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t v = w[k];
+        o[k] = (uint64_t) lut[v & 15u] | ((uint64_t) lut[(v >> 8) & 15u] << 16) | ((uint64_t) lut[(v >> 16) & 15u] << 32) | ((uint64_t) lut[(v >> 24) & 15u] << 48);
+        o[k + 4] = (uint64_t) lut[(v >> 4) & 15u] | ((uint64_t) lut[(v >> 12) & 15u] << 16) | ((uint64_t) lut[(v >> 20) & 15u] << 32) | ((uint64_t) lut[v >> 28] << 48);
+    }
+}
+
+// the experts' activation, relu(clamp tanh(x / clamp))^2, into fp16 (at most clamp^2 = 256)
+__global__ void k_act_half(const float * __restrict__ x, size_t n, float clamp, __half * __restrict__ out) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    if (clamp > 0) v = clamp * tanhf(v / clamp);
+    v = fmaxf(v, 0.0f);
+    out[i] = __float2half(v * v);
 }
 
 } // namespace nc

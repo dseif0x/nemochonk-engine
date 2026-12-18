@@ -10,7 +10,7 @@ struct EngineOptions {
     std::string model_path;
     int n_ctx = 8192;
     int n_threads = 8;             // CPU threads for expert misses (physical cores)
-    int n_batch = 256;             // tokens per forward pass during prefill (two pipelined halves from 32 up)
+    int n_batch = 4096;            // tokens per forward pass during prefill: 1024 and more go through the large-batch path
     int expert_cache_mb = -1;      // VRAM for hot experts; -1: whatever is free, 0: off
     bool fp8 = true;               // dense weights as FP8 E4M3 blocks (the trained format) instead of BF16
     bool fp8_head = true;          // also the output head
@@ -57,6 +57,7 @@ public:
     int32_t draft(int32_t next);
     void decode_spec(int32_t next, int32_t guess, float * logits_next, float * logits_guess);
     void reject();
+    void debug_jump(int pos);      // benchmark only: continue as if the context held `pos` tokens
 
     // Debug: copy of the residual streams [n_embd][3] after layer il of the last decode.
     void set_dump_layers(bool on);
