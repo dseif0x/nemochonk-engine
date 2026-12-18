@@ -956,8 +956,8 @@ struct Engine::Impl : Scratch {
             uint8_t * st = t_stage_h[b];
             t_pool->parallel_for(job.n * 2, [&](int i) {
                 const int k = i / 2, ex = job.e[k];
-                if (i & 1) memcpy(st + k * raw + raw_up, job.dn + (size_t) ex * raw_up, raw_up);
-                else memcpy(st + k * raw, job.up + (size_t) ex * raw_up, raw_up);
+                if (i & 1) nt_copy(st + k * raw + raw_up, job.dn + (size_t) ex * raw_up, raw_up);
+                else nt_copy(st + k * raw, job.up + (size_t) ex * raw_up, raw_up);
             });
             up_copy += now_ms() - u1; up_bytes += job.n * raw;
             { std::lock_guard<std::mutex> lk(t_mu); t_copied = id + 1; t_sizes[b] = job.n * raw; }
@@ -1005,8 +1005,8 @@ struct Engine::Impl : Scratch {
             t_stage_h[b] = pinned<uint8_t>(T_WAVE * t_raw); t_stage_d[b] = dalloc<uint8_t>(T_WAVE * t_raw);
             CU(cudaEventCreateWithFlags(&t_used[b], cudaEventDisableTiming));
         }
-        CU(cudaStreamCreate(&t_stream));
-        t_pool = std::make_unique<ThreadPool>(3);
+        CU(cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking));   // the default stream must not wait for the copies
+        t_pool = std::make_unique<ThreadPool>(getenv("NC_UP_THREADS") ? atoi(getenv("NC_UP_THREADS")) : 3);
         t_thread = std::thread([this] { uploader(); });
         t_thread2 = std::thread([this] { uploader2(); });
         t_re.resize(Pt); t_rw.resize(Pt);
@@ -1081,20 +1081,28 @@ struct Engine::Impl : Scratch {
         std::vector<Wave> waves;
         std::vector<UpJob> jobs;
         uint64_t hits = 0;
-        for (int e = 0, done = 0; e < n_expert;) {            // done: pairs of expert e already planned
-            Wave w; UpJob j{l.up_exps, l.down_exps, 0, {}};
-            while (e < n_expert && w.n_seg < T_WAVE && w.pairs < t_wave_pairs) {
+        // experts already in VRAM first: the GPU works on them while the first uploads arrive
+        int ord[512], n_ord = 0;
+        for (int pass = 0; pass < 2; ++pass)
+            for (int e = 0; e < n_expert; ++e) {
                 if (cnt[e] == 0 || on_cpu[e]) {
-                    if (cnt[e] && !xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e];
-                    ++e; continue;
+                    if (pass == 0 && cnt[e] && !xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e];
+                    continue;
                 }
+                const bool hit = xc_slots && xc_slot_of[il * n_expert + e] >= 0;
+                if (hit == (pass == 0)) ord[n_ord++] = e;
+            }
+        for (int oi = 0, done = 0; oi < n_ord;) {             // done: pairs of the expert already planned
+            Wave w; UpJob j{l.up_exps, l.down_exps, 0, {}};
+            while (oi < n_ord && w.n_seg < T_WAVE && w.pairs < t_wave_pairs) {
+                const int e = ord[oi];
                 const int take = std::min(cnt[e] - done, t_wave_pairs - w.pairs);
                 const int slot = xc_slots ? xc_slot_of[il * n_expert + e] : -1;
                 if (slot >= 0) { w.src[w.n_seg] = slot; hits += take; }
                 else { w.src[w.n_seg] = -1 - j.n; j.e[j.n++] = e; }
                 w.segs[w.n_seg++] = {off[e] + done, take};
                 w.pairs += take; done += take;
-                if (done == cnt[e]) { if (!xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e]; ++e; done = 0; }
+                if (done == cnt[e]) { if (!xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e]; ++oi; done = 0; }
             }
             if (w.n_seg == 0) break;
             if (j.n) { w.job = (long) jobs.size(); jobs.push_back(j); tm.expert_uploads += j.n; }

@@ -34,9 +34,9 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 |---|---|---|
 | Generation, short context | 50 tok/s with speculation, 43 without (44 and 41 in fresh chats through the server) | 20.5 tok/s |
 | Generation at 29K context | 34 tok/s | 1.3 tok/s at 26K |
-| Prefill, 4,096-token prompt | 1,250 tok/s | 294 tok/s |
-| Prefill, 29K-token prompt | 770 tok/s | |
-| Prefill of 4,096 tokens at position 250,000 | 840 tok/s | |
+| Prefill, 4,096-token prompt | 1,450 tok/s | 294 tok/s |
+| Prefill, 29K-token prompt | 1,115 tok/s | |
+| Prefill of 4,096 tokens at position 250,000 | 900 tok/s | |
 | Generation at position 250,000 (no speculation) | 33 tok/s | |
 | VRAM | 11.5 GB (4.3 dense, 6.6 expert cache) | 11.4 GB |
 
@@ -47,8 +47,8 @@ matrix products, and those go to the tensor cores:
 - Dense layers: FP8 weights and activations are expanded to fp16 with a
   power-of-two scale and multiplied with cuBLAS.
 - Experts: the tokens are sorted by expert. Experts that are not in VRAM are
-  streamed from the page cache through pinned buffers (two threads, about
-  15 GB/s), expanded from MXFP4 to fp16 on the GPU and run as one product per
+  streamed from the page cache through pinned buffers (streaming-store copy at
+  20 GB/s, then 24 GB/s over PCIe on a stream of its own), expanded from MXFP4 to fp16 on the GPU and run as one product per
   expert. Experts with few tokens that are not in VRAM run on the CPU meanwhile.
 - Sparse attention: indexer scores are a product of the queries with all keys;
   the top-k is a radix select per query.
@@ -58,7 +58,9 @@ the other, so the CPU computes one half's uncached experts while the GPU runs
 the other half's mixers.
 
 What limits it: one batch still moves 20 to 45 GB of expert weights from RAM to
-the card, and the card's fp16 peak (about 110 TFLOPS measured) puts the ceiling
+the card, and that transfer is what the GPU waits for (a third of the time);
+with around 80 tokens per expert the products themselves are bound by reading
+the fp16 weights, not by arithmetic. Beyond that, and the card's fp16 peak (about 110 TFLOPS measured) puts the ceiling
 for this model near 12,000 tok/s. `NC_TURBO_MIN=0` turns the large-batch path
 off, `NC_GEMM_MIN_B=0` cuBLAS altogether.
 

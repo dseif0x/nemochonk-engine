@@ -152,4 +152,13 @@ void ThreadPool::run(int n, void (*fn)(void *, int), void * ctx) {
     while (active_.load(std::memory_order_acquire) != 0) _mm_pause();
 }
 
+void nt_copy(uint8_t * dst, const uint8_t * src, size_t n) {
+    if (((uintptr_t) dst & 63) || (n & 63)) { memcpy(dst, src, n); return; }
+    for (size_t i = 0; i < n; i += 64) {
+        _mm_prefetch((const char *) src + i + 1024, _MM_HINT_T0);
+        _mm512_stream_si512((__m512i *) (dst + i), _mm512_loadu_si512((const void *) (src + i)));
+    }
+    _mm_sfence();
+}
+
 } // namespace nc

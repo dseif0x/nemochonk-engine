@@ -51,4 +51,8 @@ private:
     std::atomic<int> active_{0};
 };
 
+// Copy with streaming stores: the destination is not read into the cache first, which saves
+// a third of the memory traffic of a large copy.
+void nt_copy(uint8_t * dst, const uint8_t * src, size_t n);
+
 } // namespace nc
