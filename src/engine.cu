@@ -215,6 +215,7 @@ struct Engine::Impl : Scratch {
         void * p; CU(cudaMalloc(&p, n * sizeof(T)));
         CU(cudaMemset(p, 0, n * sizeof(T)));
         dev_bytes += n * sizeof(T);
+        if (getenv("NC_ALLOC") && n * sizeof(T) >= ((size_t) 24 << 20)) fprintf(stderr, "alloc %5zu MB (total %zu MB)\n", n * sizeof(T) >> 20, dev_bytes >> 20);
         return (T *) p;
     }
     template <typename T> T * pinned(size_t n) {
@@ -715,11 +716,13 @@ struct Engine::Impl : Scratch {
                 idx = att_idx;
                 m_max = top_k;
             }
-            k_attn_scores<<<dim3(m_max, Bc), n_head * 32>>>(ck, aq + (size_t) c0 * qd, idx, att_m, top_k, p0, att_logits, m_max,
-                                                            head_dim, n_head, 1.0f / sqrtf((float) head_dim));
+            k_attn_scores<<<dim3((m_max + 255) / 256, Bc), 256>>>(ck, aq + (size_t) c0 * qd, idx, att_m, top_k, p0, att_logits, m_max,
+                                                                  1.0f / sqrtf((float) head_dim));
             prof("attn scores");
-            k_attn_out<<<dim3(n_head, Bc), 256>>>(cv, idx, att_m, top_k, p0, att_logits, m_max, att_out + (size_t) c0 * qd,
-                                                  head_dim, n_head);
+            k_attn_softmax<<<dim3(n_head, Bc), 256>>>(att_m, idx != nullptr, p0, att_logits, m_max, n_head);
+            CU(cudaMemsetAsync(att_out + (size_t) c0 * qd, 0, (size_t) Bc * qd * sizeof(float)));
+            k_attn_out<<<dim3((m_max + ATT_SLICE - 1) / ATT_SLICE, Bc), ATT_D>>>(cv, idx, att_m, top_k, p0, att_logits, m_max,
+                                                                              att_out + (size_t) c0 * qd);
             prof("attn out");
         }
         mm(l.wo, att_out, qd, upd, E, B);

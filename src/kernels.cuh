@@ -671,41 +671,66 @@ __global__ void k_topk_select(const float * __restrict__ score, int ss, int pos0
 }
 
 // logits[t][h][j] = q[t][h] . K[p] * scale with p = idx[t][j] (or j), for j < m[t].
-// One block per (j, t), one warp per head.
+// One block per (256 selected positions, query): the query (heads x dim) sits in shared
+// memory, every thread takes one position and keeps all heads in registers. Heads and
+// dimension are compile-time constants so that the per-head sums stay in registers.
+#define ATT_H 16
+#define ATT_D 256
 __global__ void k_attn_scores(KVStore K, const float * __restrict__ q,
                               const int * __restrict__ idx, const int * __restrict__ m, int k, int pos0,
-                              float * __restrict__ logits, int m_max, int dim, int heads, float scale) {
-    const int j = blockIdx.x, t = blockIdx.y;
+                              float * __restrict__ logits, int m_max, float scale) {
+    __shared__ float sq[ATT_H * ATT_D];
+    const int t = blockIdx.y;
     const int mt = idx ? m[t] : pos0 + t + 1;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((int) (blockIdx.x * blockDim.x) >= mt) return;
+    for (int i = threadIdx.x; i < ATT_H * ATT_D; i += blockDim.x) sq[i] = q[(size_t) t * ATT_H * ATT_D + i];
+    __syncthreads();
     if (j >= mt) return;
     const int p = idx ? idx[(size_t) t * k + j] : j;
-    const int lane = threadIdx.x & 31, h = threadIdx.x >> 5;
-    if (h >= heads) return;
-    const float * qh = q + ((size_t) t * heads + h) * dim;
-    float acc = 0.0f;
+    float d[ATT_H];
+    #pragma unroll
+    for (int h = 0; h < ATT_H; ++h) d[h] = 0.0f;
     if (K.q) {
-        const int8_t * kp = K.q + (size_t) p * dim;
-        for (int i = lane; i < dim; i += 32) acc += qh[i] * (float) kp[i] * kv_scale(K, p, dim, i >> 5);
+        const uint32_t * kp = (const uint32_t *) (K.q + (size_t) p * ATT_D);
+        for (int b = 0; b < ATT_D / 32; ++b) {
+            float part[ATT_H];
+            #pragma unroll
+            for (int h = 0; h < ATT_H; ++h) part[h] = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                const uint32_t word = kp[b * 8 + u];
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float kv = (float) (int8_t) (word >> (8 * c));
+                    const int i = b * 32 + u * 4 + c;
+                    #pragma unroll
+                    for (int h = 0; h < ATT_H; ++h) part[h] += sq[h * ATT_D + i] * kv;
+                }
+            }
+            const float sc = kv_scale(K, p, ATT_D, b);
+            #pragma unroll
+            for (int h = 0; h < ATT_H; ++h) d[h] += part[h] * sc;
+        }
     } else {
-        const float * kp = K.f + (size_t) p * dim;
-        for (int i = lane; i < dim; i += 32) acc += qh[i] * kp[i];
+        const float * kp = K.f + (size_t) p * ATT_D;
+        for (int i = 0; i < ATT_D; ++i) {
+            const float kv = kp[i];
+            #pragma unroll
+            for (int h = 0; h < ATT_H; ++h) d[h] += sq[h * ATT_D + i] * kv;
+        }
     }
-    acc = warp_sum(acc);
-    if (lane == 0) logits[((size_t) t * heads + h) * m_max + j] = acc * scale;
+    #pragma unroll
+    for (int h = 0; h < ATT_H; ++h) logits[((size_t) t * ATT_H + h) * m_max + j] = d[h] * scale;
 }
 
-// softmax over the selected positions and out[t][h][d] = sum_j p_j V[p_j][d].
-// One block per (h, t), one thread per d.
-__global__ void k_attn_out(KVStore V, const int * __restrict__ idx,
-                           const int * __restrict__ m, int k, int pos0,
-                           const float * __restrict__ logits, int m_max, float * __restrict__ out,
-                           int dim, int heads) {
+// Softmax in place over the first m[t] logits of every (query, head). One block each.
+__global__ void k_attn_softmax(const int * __restrict__ m, bool sel, int pos0, float * __restrict__ logits,
+                               int m_max, int heads) {
     __shared__ float sh[32];
     __shared__ float red[2];
     const int h = blockIdx.x, t = blockIdx.y;
-    const int n = idx ? m[t] : pos0 + t + 1;
-    const int * ix = idx ? idx + (size_t) t * k : nullptr;
-    const float * l = logits + ((size_t) t * heads + h) * m_max;
+    const int n = sel ? m[t] : pos0 + t + 1;
+    float * l = logits + ((size_t) t * heads + h) * m_max;
     float mx = -INFINITY;
     for (int j = threadIdx.x; j < n; j += blockDim.x) mx = fmaxf(mx, l[j]);
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
@@ -720,17 +745,35 @@ __global__ void k_attn_out(KVStore V, const int * __restrict__ idx,
     mx = red[0];
     float s = 0.0f;
     for (int j = threadIdx.x; j < n; j += blockDim.x) s += __expf(l[j] - mx);
-    const float tot = block_sum(s, sh);
+    const float inv = 1.0f / block_sum(s, sh);
+    for (int j = threadIdx.x; j < n; j += blockDim.x) l[j] = __expf(l[j] - mx) * inv;
+}
+
+// out[t][h] = sum_j prob[t][h][j] * V[p_j]. One block per (query, slice of the positions),
+// one thread per value dimension with all heads in registers; the slices add up atomically,
+// so `out` must be zero before.
+#define ATT_SLICE 512
+__global__ void k_attn_out(KVStore V, const int * __restrict__ idx,
+                           const int * __restrict__ m, int k, int pos0,
+                           const float * __restrict__ prob, int m_max, float * __restrict__ out) {
+    const int t = blockIdx.y;
+    const int n = idx ? m[t] : pos0 + t + 1;
+    const int j0 = blockIdx.x * ATT_SLICE, j1 = min(n, j0 + ATT_SLICE);
+    if (j0 >= n) return;
+    const int * ix = idx ? idx + (size_t) t * k : nullptr;
+    const float * pr = prob + (size_t) t * ATT_H * m_max;
     const int d = threadIdx.x;
-    if (d < dim) {
-        float acc = 0.0f;
-        for (int j = 0; j < n; ++j) {
-            const int p = ix ? ix[j] : j;
-            const float v = V.q ? (float) V.q[(size_t) p * dim + d] * kv_scale(V, p, dim, d >> 5) : V.f[(size_t) p * dim + d];
-            acc += __expf(l[j] - mx) * v;
-        }
-        out[((size_t) t * heads + h) * dim + d] = acc / tot;
+    float acc[ATT_H];
+    #pragma unroll
+    for (int h = 0; h < ATT_H; ++h) acc[h] = 0.0f;
+    for (int j = j0; j < j1; ++j) {
+        const int p = ix ? ix[j] : j;
+        const float v = V.q ? (float) V.q[(size_t) p * ATT_D + d] * kv_scale(V, p, ATT_D, d >> 5) : V.f[(size_t) p * ATT_D + d];
+        #pragma unroll
+        for (int h = 0; h < ATT_H; ++h) acc[h] += pr[(size_t) h * m_max + j] * v;
     }
+    #pragma unroll
+    for (int h = 0; h < ATT_H; ++h) atomicAdd(&out[((size_t) t * ATT_H + h) * ATT_D + d], acc[h]);
 }
 
 // ---------------------------------------------------------------- routed experts, native MXFP4
