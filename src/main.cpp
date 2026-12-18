@@ -26,6 +26,7 @@ int main(int argc, char ** argv) {
         auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(1); } return argv[++i]; };
         if (a == "-m" || a == "--model") opt.model_path = next();
         else if (a == "--ctx") opt.n_ctx = atoi(next().c_str());
+        else if (a == "--kv-f32") opt.kv_q8 = false;
         else if (a == "--threads") opt.n_threads = atoi(next().c_str());
         else if (a == "--tokens") tokens_arg = next();
         else if (a == "--tokens-file") {

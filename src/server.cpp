@@ -255,6 +255,7 @@ int main(int argc, char ** argv) {
         else if (a == "--host") host = next();
         else if (a == "--port") port = atoi(next().c_str());
         else if (a == "--ctx" || a == "-c") opt.n_ctx = atoi(next().c_str());
+        else if (a == "--kv-f32") opt.kv_q8 = false;
         else if (a == "--batch") opt.n_batch = atoi(next().c_str());
         else if (a == "--threads" || a == "-t") opt.n_threads = atoi(next().c_str());
         else if (a == "--expert-cache-mb") opt.expert_cache_mb = atoi(next().c_str());

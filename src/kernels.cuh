@@ -1,3 +1,4 @@
+#include <cuda_fp16.h>
 // CUDA kernels. Activations are fp32 and batched token-major: [B][dim] with an
 // explicit stride. Weights are read in their stored type and widened in the kernel.
 #pragma once
@@ -395,22 +396,64 @@ __global__ void k_gdp_step(float * __restrict__ state, const float * __restrict_
 }
 
 // ---------------------------------------------------------------- attention
+// KVStore cache storage. Either fp32 (f), or 8 bits per value (q) in blocks of 32 with one fp16
+// scale per block (s), the layout llama.cpp calls q8_0: value = q * scale.
+struct KVStore {
+    const float * f;
+    const int8_t * q;
+    const uint16_t * s;
+};
+
+__device__ __forceinline__ float kv_scale(const KVStore & c, size_t p, int dim, int blk) {
+    return __half2float(__ushort_as_half(c.s[p * (dim >> 5) + blk]));
+}
+
+// Quantize n vectors of `dim` values (a multiple of 32) into the cache at position pos0.
+// One block per vector, one warp per block of 32.
+__global__ void k_q8_store(const float * __restrict__ src, int8_t * __restrict__ q, uint16_t * __restrict__ sc,
+                           int pos0, int dim) {
+    const int i = threadIdx.x;
+    const size_t p = (size_t) pos0 + blockIdx.x;
+    const float v = src[(size_t) blockIdx.x * dim + i];
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    // round the scale up to fp16 first, so that the stored scale is the one used to quantize
+    __half h = __float2half_ru(amax / 127.0f);
+    const float sf = __half2float(h);
+    if ((i & 31) == 0) sc[p * (dim >> 5) + (i >> 5)] = __half_as_ushort(h);
+    const float r = sf > 0.0f ? rintf(v / sf) : 0.0f;
+    q[p * dim + i] = (int8_t) fminf(fmaxf(r, -127.0f), 127.0f);
+}
+
 // Query t of the batch sits at position pos0 + t and sees positions 0 .. pos0 + t.
 //
 // Lightning indexer: score[t][p] = sum_h relu(q[t][h] . k_p) * w[t][h]
-__global__ void k_indexer_scores(const float * __restrict__ keys, const float * __restrict__ q,
+__global__ void k_indexer_scores(KVStore keys, const float * __restrict__ q,
                                  const float * __restrict__ w, float * __restrict__ score, int ss,
                                  int pos0, int dim, int heads) {
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (p > pos0 + t) return;
-    const float * kp = keys + (size_t) p * dim;
     const float * qt = q + (size_t) t * heads * dim;
     float s = 0.0f;
-    for (int h = 0; h < heads; ++h) {
-        float d = 0.0f;
-        for (int i = 0; i < dim; ++i) d += qt[h * dim + i] * kp[i];
-        s += fmaxf(d, 0.0f) * w[t * heads + h];
+    if (keys.q) {
+        const int8_t * kp = keys.q + (size_t) p * dim;
+        for (int h = 0; h < heads; ++h) {
+            float d = 0.0f;
+            for (int b = 0; b < (dim >> 5); ++b) {
+                float part = 0.0f;
+                for (int i = b * 32; i < b * 32 + 32; ++i) part += qt[h * dim + i] * (float) kp[i];
+                d += part * kv_scale(keys, p, dim, b);
+            }
+            s += fmaxf(d, 0.0f) * w[t * heads + h];
+        }
+    } else {
+        const float * kp = keys.f + (size_t) p * dim;
+        for (int h = 0; h < heads; ++h) {
+            float d = 0.0f;
+            for (int i = 0; i < dim; ++i) d += qt[h * dim + i] * kp[i];
+            s += fmaxf(d, 0.0f) * w[t * heads + h];
+        }
     }
     score[(size_t) t * ss + p] = s;
 }
@@ -471,26 +514,31 @@ __global__ void k_topk_select(const float * __restrict__ score, int ss, int pos0
 
 // logits[t][h][j] = q[t][h] . K[p] * scale with p = idx[t][j] (or j), for j < m[t].
 // One block per (j, t), one warp per head.
-__global__ void k_attn_scores(const float * __restrict__ K, const float * __restrict__ q,
+__global__ void k_attn_scores(KVStore K, const float * __restrict__ q,
                               const int * __restrict__ idx, const int * __restrict__ m, int k, int pos0,
                               float * __restrict__ logits, int m_max, int dim, int heads, float scale) {
     const int j = blockIdx.x, t = blockIdx.y;
     const int mt = idx ? m[t] : pos0 + t + 1;
     if (j >= mt) return;
     const int p = idx ? idx[(size_t) t * k + j] : j;
-    const float * kp = K + (size_t) p * dim;
     const int lane = threadIdx.x & 31, h = threadIdx.x >> 5;
     if (h >= heads) return;
     const float * qh = q + ((size_t) t * heads + h) * dim;
     float acc = 0.0f;
-    for (int i = lane; i < dim; i += 32) acc += qh[i] * kp[i];
+    if (K.q) {
+        const int8_t * kp = K.q + (size_t) p * dim;
+        for (int i = lane; i < dim; i += 32) acc += qh[i] * (float) kp[i] * kv_scale(K, p, dim, i >> 5);
+    } else {
+        const float * kp = K.f + (size_t) p * dim;
+        for (int i = lane; i < dim; i += 32) acc += qh[i] * kp[i];
+    }
     acc = warp_sum(acc);
     if (lane == 0) logits[((size_t) t * heads + h) * m_max + j] = acc * scale;
 }
 
 // softmax over the selected positions and out[t][h][d] = sum_j p_j V[p_j][d].
 // One block per (h, t), one thread per d.
-__global__ void k_attn_out(const float * __restrict__ V, const int * __restrict__ idx,
+__global__ void k_attn_out(KVStore V, const int * __restrict__ idx,
                            const int * __restrict__ m, int k, int pos0,
                            const float * __restrict__ logits, int m_max, float * __restrict__ out,
                            int dim, int heads) {
@@ -520,7 +568,8 @@ __global__ void k_attn_out(const float * __restrict__ V, const int * __restrict_
         float acc = 0.0f;
         for (int j = 0; j < n; ++j) {
             const int p = ix ? ix[j] : j;
-            acc += __expf(l[j] - mx) * V[(size_t) p * dim + d];
+            const float v = V.q ? (float) V.q[(size_t) p * dim + d] * kv_scale(V, p, dim, d >> 5) : V.f[(size_t) p * dim + d];
+            acc += __expf(l[j] - mx) * v;
         }
         out[((size_t) t * heads + h) * dim + d] = acc / tot;
     }

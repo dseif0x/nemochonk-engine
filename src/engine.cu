@@ -51,7 +51,10 @@ struct Layer {
     // attention + indexer
     Mat idx_qb, idx_k, idx_proj;
     float *idx_q_norm = nullptr, *idx_q_norm_b = nullptr, *idx_k_norm = nullptr, *idx_k_norm_b = nullptr;
+    // KV cache: attention keys, values and indexer keys, fp32 or 8-bit blocks (see struct KV)
     float *cache_k = nullptr, *cache_v = nullptr, *cache_ik = nullptr;
+    int8_t *qk = nullptr, *qv = nullptr, *qik = nullptr;
+    uint16_t *sk = nullptr, *sv = nullptr, *sik = nullptr;
 
     // dense FFN
     Mat ffn_up, ffn_down;
@@ -310,9 +313,16 @@ struct Engine::Impl : Scratch {
                 l.idx_q_norm_b = fvec(b + "indexer.q_norm.bias");
                 l.idx_k_norm = fvec(b + "indexer.k_norm.weight");
                 l.idx_k_norm_b = fvec(b + "indexer.k_norm.bias");
-                l.cache_k = dalloc<float>((size_t) opt.n_ctx * head_dim);
-                l.cache_v = dalloc<float>((size_t) opt.n_ctx * head_dim);
-                l.cache_ik = dalloc<float>((size_t) opt.n_ctx * idx_dim);
+                const size_t nc = (size_t) opt.n_ctx;
+                if (opt.kv_q8) {
+                    l.qk = dalloc<int8_t>(nc * head_dim); l.sk = dalloc<uint16_t>(nc * head_dim / 32);
+                    l.qv = dalloc<int8_t>(nc * head_dim); l.sv = dalloc<uint16_t>(nc * head_dim / 32);
+                    l.qik = dalloc<int8_t>(nc * idx_dim); l.sik = dalloc<uint16_t>(nc * idx_dim / 32);
+                } else {
+                    l.cache_k = dalloc<float>(nc * head_dim);
+                    l.cache_v = dalloc<float>(nc * head_dim);
+                    l.cache_ik = dalloc<float>(nc * idx_dim);
+                }
             }
             if (l.n_ff || l.n_ff_exp) {
                 l.ffn_norm = fvec(b + "ffn_norm.weight");
@@ -554,11 +564,19 @@ struct Engine::Impl : Scratch {
         const int n_max = pos0 + B;
         const int qd = n_head * head_dim;
         mm(l.wq, cur, E, aq, qd, B);
-        mm(l.wk, cur, E, l.cache_k + (size_t) pos0 * head_dim, head_dim, B);
-        mm(l.wv, cur, E, l.cache_v + (size_t) pos0 * head_dim, head_dim, B);
+        const bool q8 = l.qk != nullptr;
+        float * tk = big, * tv = big + (size_t) B * head_dim, * tik = big + (size_t) 2 * B * head_dim;
+        mm(l.wk, cur, E, q8 ? tk : l.cache_k + (size_t) pos0 * head_dim, head_dim, B);
+        mm(l.wv, cur, E, q8 ? tv : l.cache_v + (size_t) pos0 * head_dim, head_dim, B);
         // indexer key: LayerNorm(W_ik x)
         mm(l.idx_k, cur, E, akv, idx_dim, B);
-        k_layer_norm<<<B, 128>>>(akv, l.idx_k_norm, l.idx_k_norm_b, l.cache_ik + (size_t) pos0 * idx_dim, idx_dim, ln_eps);
+        k_layer_norm<<<B, 128>>>(akv, l.idx_k_norm, l.idx_k_norm_b, q8 ? tik : l.cache_ik + (size_t) pos0 * idx_dim, idx_dim, ln_eps);
+        if (q8) {
+            k_q8_store<<<B, head_dim>>>(tk, l.qk, l.sk, pos0, head_dim);
+            k_q8_store<<<B, head_dim>>>(tv, l.qv, l.sv, pos0, head_dim);
+            k_q8_store<<<B, idx_dim>>>(tik, l.qik, l.sik, pos0, idx_dim);
+        }
+        const KVStore ck{l.cache_k, l.qk, l.sk}, cv{l.cache_v, l.qv, l.sv}, cik{l.cache_ik, l.qik, l.sik};
 
         const int * idx = nullptr;
         int m_max = n_max;
@@ -568,14 +586,14 @@ struct Engine::Impl : Scratch {
             mm(l.idx_qb, iqn, E, iq, idx_heads * idx_dim, B);
             mm(l.idx_proj, cur, E, iw, idx_heads, B);
             k_scale<<<nb(B * idx_heads), 256>>>(iw, B * idx_heads, 1.0f / sqrtf((float) (idx_dim * idx_heads)));
-            k_indexer_scores<<<dim3(nb(n_max), B), 256>>>(l.cache_ik, iq, iw, iscore, opt.n_ctx, pos0, idx_dim, idx_heads);
+            k_indexer_scores<<<dim3(nb(n_max), B), 256>>>(cik, iq, iw, iscore, opt.n_ctx, pos0, idx_dim, idx_heads);
             k_topk_select<<<B, 1024>>>(iscore, opt.n_ctx, pos0, top_k, att_idx, att_m);
             idx = att_idx;
             m_max = top_k;
         }
-        k_attn_scores<<<dim3(m_max, B), n_head * 32>>>(l.cache_k, aq, idx, att_m, top_k, pos0, att_logits, m_max,
+        k_attn_scores<<<dim3(m_max, B), n_head * 32>>>(ck, aq, idx, att_m, top_k, pos0, att_logits, m_max,
                                                        head_dim, n_head, 1.0f / sqrtf((float) head_dim));
-        k_attn_out<<<dim3(n_head, B), 256>>>(l.cache_v, idx, att_m, top_k, pos0, att_logits, m_max, att_out,
+        k_attn_out<<<dim3(n_head, B), 256>>>(cv, idx, att_m, top_k, pos0, att_logits, m_max, att_out,
                                              head_dim, n_head);
         mm(l.wo, att_out, qd, upd, E, B);
     }

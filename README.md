@@ -19,6 +19,7 @@ long context.
 | Native MXFP4 experts on the GPU + hot-expert VRAM cache | done |
 | FP8 E4M3 dense weights (the format the model was trained for) | done |
 | Batched prefill (pipelined halves, experts grouped per batch), GPU top-k for the sparse attention | done |
+| 8-bit KV cache: 256K context in 1.7 GB of VRAM | done |
 | Tokenizer (tekken BPE), token-for-token equal to llama.cpp | done |
 | Chat template, rendered to token ids in C++ | done |
 | OpenAI-compatible server with prompt reuse across turns | done |
@@ -127,7 +128,7 @@ preloading; it is just not updated at exit.
   continues from there (the usual case: the client drops the reasoning).
 - `--hot-file` remembers which experts were hot; they are back in VRAM 0.6 s
   after the next start. Without it the first few hundred tokens run slower.
-- Options: `--ctx N` (each 1,000 tokens of context cost 20 MB of VRAM, taken
+- Options: `--ctx N` (each 1,000 tokens of context cost about 6 MB of VRAM, taken
   from the expert cache), `--batch N`, `--threads N`, `--alias name`,
   `--api-key k` (or `NC_API_KEY`, or `--api-key-file f`: first line of the file), `--reasoning-effort low|high|max` (default for
   requests that do not say), `--expert-cache-mb N`, `--no-spec` (no speculative decoding), `--bf16`.
@@ -163,6 +164,11 @@ logits, the residual streams per layer and the MoE intermediates; `tools/compare
 - Speculative decoding: 200 greedy tokens are identical with and without it. The
   MTP layer itself has not been compared with llama.cpp; a wrong MTP layer could
   only lower the acceptance rate, not change the output.
+- KV cache: keys, values and indexer keys are stored as 8-bit blocks of 32 with an
+  fp16 scale each (the layout llama.cpp calls q8_0), 5 KB per token instead of
+  20 KB. Against the fp32 cache (`--kv-f32`) on 4,096 tokens: same top token at
+  99 % of the positions, KL 0.001, perplexity 3.751 against 3.735 where the
+  sparse attention is active.
 - Tokenizer: identical ids to `llama-tokenize` on 150,000 tokens of prose, code
   and an edge-case file (numbers, mixed case, scripts, emoji, whitespace runs).
 - Chat template: `tools/template_check.py` renders requests with the original

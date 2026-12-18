@@ -14,6 +14,7 @@ struct EngineOptions {
     int expert_cache_mb = -1;      // VRAM for hot experts; -1: whatever is free, 0: off
     bool fp8 = true;               // dense weights as FP8 E4M3 blocks (the trained format) instead of BF16
     bool fp8_head = true;          // also the output head
+    bool kv_q8 = true;             // KV cache as 8-bit blocks with fp16 scales (5 KB per token) instead of fp32 (20 KB)
     bool mtp = true;               // load the MTP head (layer after the trunk) for speculative decoding
     std::string hot_file;          // expert usage, loaded at start (preload) and saved at exit
 };
