@@ -107,6 +107,17 @@ struct Engine::Impl {
     Timings tm;
     size_t dev_bytes = 0;
 
+    // NC_PROFILE=1: synchronize after every stage and attribute the time
+    bool profile = getenv("NC_PROFILE") != nullptr;
+    double prof_t = 0;
+    std::vector<std::pair<std::string, double>> prof_acc;
+    void prof(const char * name) {
+        if (!profile) return;
+        cudaDeviceSynchronize();
+        const double t = now_ms();
+        for (auto & p : prof_acc) if (p.first == name) { p.second += t - prof_t; prof_t = t; return; }
+        prof_acc.emplace_back(name, t - prof_t); prof_t = t;
+    }
     std::vector<uint32_t> expert_use;   // [layer][expert] call counts (NC_EXPERT_STATS)
 
     Impl(const EngineOptions & o) : opt(o), gg(o.model_path), pool(std::max(0, o.n_threads - 1)) {
@@ -121,6 +132,7 @@ struct Engine::Impl {
     }
     ~Impl() {
         save_hot_file();
+        for (auto & p : prof_acc) fprintf(stderr, "  %-14s %7.3f ms/token\n", p.first.c_str(), p.second / std::max<uint64_t>(1, tm.tokens));
         if (!getenv("NC_EXPERT_STATS") || expert_use.empty()) return;
         std::vector<uint32_t> u(expert_use);
         std::sort(u.begin(), u.end(), std::greater<uint32_t>());
@@ -437,9 +449,11 @@ struct Engine::Impl {
         mv(l.wg, cur, gate);
         mv(l.alpha, cur, alpha);
         mv(l.beta, cur, beta);
+        prof("gdp proj");
         k_gdp_conv<<<(gC + 255) / 256, 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK);
         k_gdp_step<<<gH, gD>>>(l.state, mixed, alpha, beta, l.dt_b, l.ssm_a, gate, l.ssm_norm, gout,
                                gH, gD, gV, gR, rms_eps);
+        prof("gdp step");
         mv(l.wo, gout, upd);
     }
 
@@ -493,6 +507,7 @@ struct Engine::Impl {
         k_relu_sqr<<<(l.n_ff_exp + 255) / 256, 256>>>(sh_h, l.n_ff_exp, clamp);
         mv(l.down_shexp, sh_h, sh_o);
 
+        prof("moe dense");
         double t0 = now_ms();
         CU(cudaMemcpy(h_moe, moe_logits, (size_t) (n_expert + n_lat) * sizeof(float), cudaMemcpyDeviceToHost));
         double t1 = now_ms();
@@ -540,6 +555,7 @@ struct Engine::Impl {
             k_mxfp4_mv<<<n_hit * n_lat / 8, 256>>>(xc_pool, d_slots, xc_slot_bytes, xc_down_off, exp_h, l.n_ff_exp,
                                                    exp_o, n_lat, l.n_ff_exp / 32, 0.0f, d_wgt);
         }
+        prof("moe gpu exp");
         for (int j = 0; j < n_lat; ++j) h_lat[j] = 0.0f;
         if (n_miss) {
             pool.run(jobs, n_miss);
@@ -548,6 +564,7 @@ struct Engine::Impl {
                 for (int j = 0; j < n_lat; ++j) h_lat[j] += miss_w[i] * o[j];
             }
         }
+        prof("moe cpu exp");
         tm.expert_calls += n_used; tm.expert_hits += n_hit;
         if (expert_use.empty()) expert_use.assign(layers.size() * (size_t) n_expert, 0);
         for (int i = 0; i < n_used; ++i) ++expert_use[(size_t) il * n_expert + order[i]];
@@ -575,16 +592,21 @@ struct Engine::Impl {
         CU(cudaMemcpy(emb_d, h_emb, (size_t) E * sizeof(float), cudaMemcpyHostToDevice));
         k_init_streams<<<(E + 255) / 256, 256>>>(streams, emb_d, E, S);
         if (dump) dumps.assign(n_layer, {});
+        if (profile) { cudaDeviceSynchronize(); prof_t = now_ms(); }
 
         for (int il = 0; il < n_layer; ++il) {
             Layer & l = layers[il];
             read(l.hc_attn_read, l.attn_norm, cur);
             if (l.n_ff_exp) read(l.hc_moe_read, l.pre_exp_norm, routed);   // before the mixer writes
+            prof("read/write");
             if (l.recr) gdp(l); else attention(l);
+            prof(l.recr ? "gdp wo" : "attention");
             write(l.hc_attn_mix, l.hc_attn_write, upd);
             if (l.n_ff || l.n_ff_exp) {
                 read(l.hc_ffn_read, l.ffn_norm, cur);
+                prof("read/write");
                 if (l.n_ff_exp) moe(l); else dense_ffn(l);
+                prof(l.n_ff_exp ? "moe tail" : "dense ffn");
                 write(l.hc_ffn_mix, l.hc_ffn_write, upd);
             }
             if (dump) {
@@ -594,7 +616,9 @@ struct Engine::Impl {
         }
         if (logits) {
             read(hc_head_read, output_norm, cur);
+            prof("read/write");
             mv(out_head, cur, logits_d);
+            prof("head");
             CU(cudaMemcpy(logits, logits_d, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost));
         } else {
             CU(cudaDeviceSynchronize());
