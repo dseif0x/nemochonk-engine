@@ -50,14 +50,20 @@ public:
     void decode(const int32_t * tokens, int n, float * logits_last, float * logits_all = nullptr);
 
     // Speculative decoding with the model's MTP head.
-    //   draft(next):  `next` is the token about to be decoded; returns the head's guess for the one after it.
-    //   decode_spec(next, guess, l_next, l_guess): both in one pass; l_next are the logits after `next`
-    //                 (they decide whether the guess holds), l_guess the logits after the guess.
-    //   reject():     the guess was wrong: drop it again (the state is as after `next`).
+    //   draft_plan(next, guesses): `next` is the token about to be decoded; the head guesses the
+    //                 token after it and, if it is very sure, the one after that. Returns how many
+    //                 guesses should go along (0 to 2), by the head's confidence.
+    //   decode_spec(tokens, n, logits): `next` and the guesses in one pass; logits [n][n_vocab],
+    //                 row i are the logits after token i (row 0 decides whether guess 1 holds, ...).
+    //   reject(n):    the last n guesses were wrong: drop them (the state is as before them).
+    //   draft / draft_more / draft_confidence: the single steps of draft_plan.
     bool has_mtp() const;
+    int draft_plan(int32_t next, int32_t * guesses);
+    void decode_spec(const int32_t * tokens, int n, float * logits);
+    void reject(int n_drop);
     int32_t draft(int32_t next);
-    void decode_spec(int32_t next, int32_t guess, float * logits_next, float * logits_guess);
-    void reject();
+    float draft_confidence() const;
+    int32_t draft_more(int32_t guess);
     void debug_jump(int pos);      // benchmark only: continue as if the context held `pos` tokens
 
     // Debug: copy of the residual streams [n_embd][3] after layer il of the last decode.

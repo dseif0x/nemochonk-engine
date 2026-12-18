@@ -372,7 +372,7 @@ __global__ void k_scale(float * __restrict__ y, int n, float s) {
 __global__ void k_gdp_conv(float * __restrict__ state, const float * __restrict__ w,
                            const float * __restrict__ in, float * __restrict__ out, int C, int K, int B,
                            float * __restrict__ mid, int in_stride) {
-    // mid != nullptr: also store the state after the first token there (speculative decoding)
+    // mid != nullptr: also store the state after each token but the last there, [B-1][C][K-1] (speculative decoding)
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float * sp = state + (size_t) c * (K - 1);
@@ -386,7 +386,7 @@ __global__ void k_gdp_conv(float * __restrict__ state, const float * __restrict_
         for (int k = 0; k < K - 2; ++k) s[k] = s[k + 1];
         s[K - 2] = x;
         out[(size_t) t * C + c] = silu(acc);
-        if (mid && t == 0) for (int k = 0; k < K - 1; ++k) mid[(size_t) c * (K - 1) + k] = s[k];
+        if (mid && t < B - 1) for (int k = 0; k < K - 1; ++k) mid[((size_t) t * C + c) * (K - 1) + k] = s[k];
     }
     for (int k = 0; k < K - 1; ++k) sp[k] = s[k];
 }
@@ -407,7 +407,7 @@ __global__ void k_gdp_step(float * __restrict__ state, const float * __restrict_
                            float * __restrict__ out, int H, int D, int V, int R, float rms_eps, int B,
                            float * __restrict__ mid, int as, int bs, int gs) {
     // as, bs, gs: values per token in alpha, beta_raw and gate (they may be parts of a wider row)
-    // mid != nullptr: also store the state after the first token there (speculative decoding)
+    // mid != nullptr: also store the state after each token but the last there, [B-1][H][V][D] (speculative decoding)
     enum { L = 16, W = 8 };        // lanes per row, columns per lane (D = L * W = 128)
     __shared__ float sh[32];
     __shared__ float kq[128];      // current normalized k (or q)
@@ -454,8 +454,8 @@ __global__ void k_gdp_step(float * __restrict__ state, const float * __restrict_
         const float tot = block_sum(os, sh);
         if (threadIdx.x < V)
             out[(size_t) tok * H * V + h * V + threadIdx.x] = ob[threadIdx.x] * rsqrtf(tot / V + rms_eps) * norm_w[h * V + threadIdx.x];
-        if (mid && tok == 0) {
-            float * mp = mid + ((size_t) h * V + row) * D + c0;
+        if (mid && tok < B - 1) {
+            float * mp = mid + (((size_t) tok * H + h) * V + row) * D + c0;
             for (int i = 0; i < W; ++i) mp[i] = m[i];
         }
         __syncthreads();

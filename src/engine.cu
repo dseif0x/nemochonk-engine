@@ -177,6 +177,7 @@ struct Engine::Impl : Scratch {
     // A draft only needs a likely token, not the whole vocabulary: the head's rows of the
     // tokens that were probable lately (a running mean of the trunk's own probabilities) are
     // kept as a small matrix, and the draft reads that instead of all 805 MB.
+    float draft_p = 0.0f;                      // how sure the last draft was
     int draft_n = 0;                           // tokens on the short list (NC_DRAFT_N, 0: the full head)
     Mat head_s;                                // their rows of the output matrix
     float * h_ema = nullptr;                   // [V] running mean of the probabilities
@@ -208,7 +209,12 @@ struct Engine::Impl : Scratch {
     int32_t mtp_ahead = -1;                    // the token it consumed at n_pos, ahead of the trunk
     bool spec_pipe = getenv("NC_SPEC_PIPE") && atoi(getenv("NC_SPEC_PIPE"));   // experiment: slower, each half reads the dense weights
     bool moe_early = !getenv("NC_MOE_EARLY") || atoi(getenv("NC_MOE_EARLY"));   // CPU experts overlap the layer's mixer
-    bool save_mid = false;                     // this forward pass is a speculative pair
+    bool save_mid = false;                     // this forward pass is speculative: one real token and guesses behind it
+    static constexpr int SPEC_MAX = 2;         // guesses per pass
+    int spec_B = 0;                            // tokens of the last speculative pass
+    float spec_min = getenv("NC_SPEC_MIN") ? (float) atof(getenv("NC_SPEC_MIN")) : 0.30f;       // below: no guess goes along
+    float spec_chain1 = getenv("NC_SPEC_CHAIN1") ? (float) atof(getenv("NC_SPEC_CHAIN1")) : 0.90f;   // from here: a second guess is tried
+    float spec_chain2 = getenv("NC_SPEC_CHAIN2") ? (float) atof(getenv("NC_SPEC_CHAIN2")) : 0.70f;   // and goes along if it is this sure
     std::vector<int32_t> hist;                 // tokens by position
     int P = 0;                                 // max GPU pairs per set = Bset * n_used
     Scratch other;                             // the second set (pipelined prefill)
@@ -437,8 +443,8 @@ struct Engine::Impl : Scratch {
                 l.conv_state = dalloc<float>((size_t) gC * (gK - 1));
                 l.state = dalloc<float>((size_t) gH * gV * gD);
                 if (has_mtp) {
-                    l.sp_conv = dalloc<float>((size_t) gC * (gK - 1));
-                    l.sp_state = dalloc<float>((size_t) gH * gV * gD);
+                    l.sp_conv = dalloc<float>((size_t) SPEC_MAX * gC * (gK - 1));
+                    l.sp_state = dalloc<float>((size_t) SPEC_MAX * gH * gV * gD);
                 }
             } else {
                 l.idx_qb = mat(b + "indexer.attn_q_b.weight", opt.fp8);
@@ -1031,6 +1037,7 @@ struct Engine::Impl : Scratch {
     void mm(const Mat & m, const float * x, int xs, float * y, int ys, int B) {
         if (mm_gemm(m, x, xs, y, ys, B)) return;
         int t = 0;
+        if (B == 3) { mm_part<3>(m, x, xs, y, ys, 1); return; }   // one read of the matrix for a pass with two guesses
         if (int g = (B - t) / 8) { mm_part<8>(m, x + (size_t) t * xs, xs, y + (size_t) t * ys, ys, g); t += g * 8; }
         if (int g = (B - t) / 4) { mm_part<4>(m, x + (size_t) t * xs, xs, y + (size_t) t * ys, ys, g); t += g * 4; }
         if (int g = (B - t) / 2) { mm_part<2>(m, x + (size_t) t * xs, xs, y + (size_t) t * ys, ys, g); t += g * 2; }
@@ -1807,17 +1814,66 @@ struct Engine::Impl : Scratch {
         if (draft_n && sl_seen >= 16 && (!sl_ready || sl_since >= 32)) sl_refresh();
         mtp_run(mtp_toks.data(), (int) mtp_toks.size(), mtp_logits.data());
         mtp_ahead = next;
-        const int best = (int) (std::max_element(mtp_logits.begin(), mtp_logits.begin() + (sl_ready ? draft_n : V)) - mtp_logits.begin());
+        const int nl = sl_ready ? draft_n : V;
+        const int best = (int) (std::max_element(mtp_logits.begin(), mtp_logits.begin() + nl) - mtp_logits.begin());
+        double sum = 0.0;                      // the guess's probability among the tokens looked at
+        for (int i = 0; i < nl; ++i) sum += std::exp((double) (mtp_logits[i] - mtp_logits[best]));
+        draft_p = (float) (1.0 / sum);
         return sl_ready ? sl_ids[best] : best;
     }
-    void decode_spec(int32_t next, int32_t guess, float * l_next, float * l_guess) {
-        const int32_t pair[2] = {next, guess};
-        spec_logits.resize((size_t) 2 * V);
-        save_mid = true;
-        try { forward(pair, 2, nullptr, spec_logits.data()); } catch (...) { save_mid = false; throw; }
+    // A second guess, for the token after `guess`: the head runs once more on its own output
+    // state in place of the trunk's (which does not exist yet). Call right after draft().
+    // The head's cache entry of that position is written again when the trunk has been there.
+    float * mtp_h = nullptr;
+    int32_t draft_more(int32_t guess) {
+        if (n_pos + 3 > opt.n_ctx || mtp_pos != n_pos + 1) { draft_p = 0.0f; return -1; }
+        if (kv_elastic && n_pos + 3 > kv_cap) kv_resize(kv_level(n_pos + 3), std::max(n_pos, mtp_pos) + 1);
+        Layer & l = layers[n_layer];
+        use(0);
+        if (!mtp_h) mtp_h = dalloc<float>(E);
+        CU(cudaMemcpy(mtp_h, cur, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));   // the head input of the first guess
+        upload_embd(&guess, 1, mtp_pos);
+        float * x0 = streams, * res = streams + (size_t) E;
+        k_rms_norm_s<<<1, 1024>>>(emb_d, E, l.enorm, big, 2 * E, E, rms_eps);
+        k_rms_norm_s<<<1, 1024>>>(mtp_h, E, l.hnorm, big + E, 2 * E, E, rms_eps);
+        mm(l.eh_proj, big, 2 * E, x0, E, 1);
+        k_rms_norm<<<1, 1024>>>(x0, l.attn_norm, cur, E, rms_eps);
+        attention(l, 1);
+        k_sum<<<nb((size_t) E), 256>>>(res, x0, upd, E);
+        k_rms_norm<<<1, 1024>>>(res, l.ffn_norm, cur, E, rms_eps);
+        k_rms_norm<<<1, 1024>>>(x0, l.pre_exp_norm, routed, E, rms_eps);
+        const auto job = moe_front(l, 1);
+        moe_back(l, 1, job());
+        k_add<<<nb(E), 256>>>(res, upd, E);
+        k_rms_norm<<<1, 1024>>>(res, l.shared_head_norm, cur, E, rms_eps);
+        mm(sl_ready ? head_s : out_head, cur, E, logits_d, V, 1);
+        const int nl = sl_ready ? draft_n : V;
+        CU(cudaMemcpy(mtp_logits.data(), logits_d, (size_t) nl * sizeof(float), cudaMemcpyDeviceToHost));
+        const int best = (int) (std::max_element(mtp_logits.begin(), mtp_logits.begin() + nl) - mtp_logits.begin());
+        double sum = 0.0;
+        for (int i = 0; i < nl; ++i) sum += std::exp((double) (mtp_logits[i] - mtp_logits[best]));
+        draft_p = (float) (1.0 / sum);
+        prof("mtp");
+        return sl_ready ? sl_ids[best] : best;
+    }
+    // `next` and the guesses behind it in one pass; logits: [n][V], row i after token i
+    void decode_spec(const int32_t * toks, int n, float * logits) {
+        if (n < 1 || n > 1 + SPEC_MAX) throw std::runtime_error("decode_spec: bad token count");
+        save_mid = n > 1;
+        try { forward(toks, n, nullptr, logits); } catch (...) { save_mid = false; throw; }
         save_mid = false;
-        memcpy(l_next, spec_logits.data(), (size_t) V * sizeof(float));
-        memcpy(l_guess, spec_logits.data() + V, (size_t) V * sizeof(float));
+        spec_B = n;
+    }
+    // what goes along with `next`: 0, 1 or 2 guesses, by how sure the head is
+    int draft_plan(int32_t next, int32_t * guesses) {
+        if (n_pos + 2 > opt.n_ctx) return 0;
+        guesses[0] = draft(next);
+        if (draft_p < spec_min) return 0;
+        if (draft_p >= spec_chain1 && SPEC_MAX >= 2) {
+            const int32_t g2 = draft_more(guesses[0]);
+            if (g2 >= 0 && draft_p >= spec_chain2) { guesses[1] = g2; return 2; }
+        }
+        return 1;
     }
     // benchmark only: pretend the context already holds `pos` tokens (cache contents undefined)
     void debug_jump(int pos) {
@@ -1828,17 +1884,22 @@ struct Engine::Impl : Scratch {
         if (getenv("NC_PROF_RESET")) { prof_acc.clear(); prof_tok0 = tm.tokens; }
     }
 
-    void reject() {
+    // the last n_drop tokens of the speculative pass were wrong guesses: back to the state before them
+    void reject(int n_drop) {
+        const int keep = spec_B - n_drop;      // tokens of the pass that stay (>= 1)
+        if (n_drop <= 0 || keep < 1) return;
+        const size_t cb = (size_t) gC * (gK - 1), sb = (size_t) gH * gV * gD;
         for (auto & l : layers) {
             if (!l.recr) continue;
-            std::swap(l.conv_state, l.sp_conv);
-            std::swap(l.state, l.sp_state);
+            CU(cudaMemcpy(l.conv_state, l.sp_conv + (keep - 1) * cb, cb * sizeof(float), cudaMemcpyDeviceToDevice));
+            CU(cudaMemcpy(l.state, l.sp_state + (keep - 1) * sb, sb * sizeof(float), cudaMemcpyDeviceToDevice));
         }
-        n_pos -= 1;
+        n_pos -= n_drop;
         hist.resize(n_pos);
+        spec_B = keep;
     }
     std::vector<int32_t> mtp_toks;
-    std::vector<float> mtp_logits, spec_logits;
+    std::vector<float> mtp_logits;
 
     void head(int B, float * logits_last, float * logits_all, int all_off) {
         // cur holds the head input of the B tokens (trunk_out)
@@ -2089,8 +2150,11 @@ void Engine::reset() { p_->reset(); }
 void Engine::checkpoint() { p_->checkpoint(); }
 bool Engine::has_mtp() const { return p_->has_mtp; }
 int32_t Engine::draft(int32_t next) { return p_->draft(next); }
-void Engine::decode_spec(int32_t next, int32_t guess, float * a, float * b) { p_->decode_spec(next, guess, a, b); }
-void Engine::reject() { p_->reject(); }
+float Engine::draft_confidence() const { return p_->draft_p; }
+int32_t Engine::draft_more(int32_t guess) { return p_->draft_more(guess); }
+void Engine::decode_spec(const int32_t * toks, int n, float * logits) { p_->decode_spec(toks, n, logits); }
+int Engine::draft_plan(int32_t next, int32_t * guesses) { return p_->draft_plan(next, guesses); }
+void Engine::reject(int n_drop) { p_->reject(n_drop); }
 void Engine::debug_jump(int pos) { p_->debug_jump(pos); }
 bool Engine::rollback() { return p_->rollback(); }
 int Engine::checkpoint_pos() const { return p_->ck_pos; }

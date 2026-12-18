@@ -111,8 +111,8 @@ int main(int argc, char ** argv) {
             const nc::Timings before = eng.timings();
             t0 = now_ms();
             printf("generated:");
-            int n_draft = 0, n_accept = 0;
-            std::vector<float> l1(logits.size()), l2(logits.size());
+            int n_draft = 0, n_accept = 0, n_pass = 0, n_plain = 0;
+            std::vector<float> ls;
             for (int i = 0; i < n_gen; ++i) {
                 printf(" %d", best);
                 fflush(stdout);
@@ -121,21 +121,30 @@ int main(int argc, char ** argv) {
                     best = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
                     continue;
                 }
-                // speculative: the MTP head guesses the token after `best`, both go through together
-                const int32_t guess = eng.draft(best);
-                eng.decode_spec(best, guess, l1.data(), l2.data());
-                const int next = (int) (std::max_element(l1.begin(), l1.end()) - l1.begin());
-                ++n_draft;
-                if (next == guess) {
-                    ++n_accept; ++i;
-                    printf(" %d", guess);
-                    best = (int) (std::max_element(l2.begin(), l2.end()) - l2.begin());
-                } else {
-                    eng.reject();
-                    best = next;
+                // speculative: the MTP head guesses the token after `best` (and maybe one more), all go through together
+                int32_t toks[3] = {best, -1, -1};
+                const int ng = eng.draft_plan(best, toks + 1);
+                if (ng == 0) {
+                    eng.decode(best, logits.data());
+                    best = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+                    ++n_plain;
+                    continue;
                 }
+                const size_t V = logits.size();
+                ls.resize(3 * V);
+                eng.decode_spec(toks, ng + 1, ls.data());
+                n_draft += ng; ++n_pass;
+                int k = 0;
+                int next = (int) (std::max_element(ls.begin(), ls.begin() + V) - ls.begin());
+                while (k < ng && next == toks[1 + k]) {
+                    ++n_accept; ++i; ++k;
+                    printf(" %d", next);
+                    next = (int) (std::max_element(ls.begin() + k * V, ls.begin() + (k + 1) * V) - ls.begin() - k * V);
+                }
+                if (k < ng) eng.reject(ng - k);
+                best = next;
             }
-            if (spec) fprintf(stderr, "\nspeculation: %d of %d guesses accepted (%.0f %%)\n", n_accept, n_draft, 100.0 * n_accept / std::max(1, n_draft));
+            if (spec) fprintf(stderr, "\nspeculation: %d of %d guesses accepted (%.0f %%), %d passes with guesses, %d without\n", n_accept, n_draft, 100.0 * n_accept / std::max(1, n_draft), n_pass, n_plain);
             t1 = now_ms();
             const nc::Timings & tm = eng.timings();
             printf("\n");

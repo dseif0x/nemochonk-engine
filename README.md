@@ -32,7 +32,7 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, chat session through the server with `--ctx 262144` (12 turns: English, German, code, a 9K-token document; general hot list) | 56 to 67 tok/s with speculation (62 on average), 54 to 57 without | 20.5 tok/s |
+| Generation, chat session through the server with `--ctx 262144` (12 turns: English, German, code, a 9K-token document; general hot list) | 58 to 72 tok/s with speculation (63 on average), 54 to 57 without | 20.5 tok/s |
 | Generation right after a 16K-token prompt | 53 tok/s without speculation | 1.3 tok/s at 26K |
 | Prefill, 4,096-token prompt | 1,400 tok/s | 294 tok/s |
 | Prefill, 16K-token prompt | 2,070 tok/s | |
@@ -127,6 +127,16 @@ probability lately (a running mean over its own outputs, renewed every 32
 tokens) and those in the recent context. The share of accepted guesses stays the
 same (72 % against 71 % on two texts) and generation with speculation gets 7 %
 faster. `NC_DRAFT_N=0` uses the full matrix.
+
+How many guesses go along depends on how sure the head is, and its probability
+for a guess is a good measure: guesses it gives more than 95 % are accepted 95 %
+of the time, those under 20 % one time in ten. Under 30 % the token runs alone
+(a pass with a guess costs 1.45 times a single one). From 90 % on, the head
+guesses once more, on its own output state in place of the trunk's, and if that
+second guess gets 70 % or more, three tokens go through in one pass; then the
+first guess holds 95 % of the time and both 82 %. Together 5 % faster than
+always one guess. `NC_SPEC_MIN`, `NC_SPEC_CHAIN1`, `NC_SPEC_CHAIN2` set the
+three thresholds.
 
 Speculative decoding: the model ships a small extra layer (MTP, `blk.40`) that
 predicts the token after next from the trunk's last state. The engine lets it
@@ -245,6 +255,9 @@ logits, the residual streams per layer and the MoE intermediates; `tools/compare
 - Same experts in the same order; argmax equal at 19 of 20 positions, the one
   difference is a near tie; logit cosine 0.997 to 1.0.
 - Batch sizes 1, 8, 32 and 256 (pipelined) agree to 1e-6 on 601 positions.
+- Speculative decoding with two guesses forced into every pass (half of them
+  wrong, so one or two tokens are undone all the time): the same 200 tokens as
+  without speculation.
 - Speculative decoding: a wrong guess is undone exactly. Greedy output with and
   without it is the same until a near tie between two tokens (it differs by which
   experts ran on the CPU and which on the GPU, 1e-6 apart); in 200 tokens that

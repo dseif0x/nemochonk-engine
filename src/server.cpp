@@ -108,7 +108,10 @@ public:
         // (an accepted guess), then logits_ are the ones after it.
         const bool spec = spec_ && eng_.has_mtp();
         int32_t next = sampler.sample(logits_.data(), (int) logits_.size());
-        bool next_decoded = false;
+        bool next_decoded = false;         // `next` is an accepted guess: already in the engine
+        std::vector<int32_t> accepted;     // more accepted guesses behind it
+        int32_t follow = -1;               // the token after them (not decoded yet)
+        const int V = (int) logits_.size();
         for (int i = 0;; ++i) {
             if (next == tok_.eos()) { out.finish = "stop"; break; }
             if (i >= budget) break;
@@ -118,23 +121,33 @@ public:
             if (!emit(rq, out, held, max_stop, c, r, false, stopped, on_delta)) { aborted = true; break; }
             if (stopped) { out.finish = "stop"; break; }
             if (next_decoded) {
-                next_decoded = false;
-            } else if (spec && eng_.pos() + 2 <= eng_.n_ctx()) {
-                // the MTP head guesses the token after `next`; both go through the trunk in one pass
-                const int32_t guess = eng_.draft(next);
-                spec_l1_.resize(logits_.size());
-                eng_.decode_spec(next, guess, spec_l1_.data(), logits_.data());
-                ctx_.push_back(next);
-                ++out.drafted_n;
-                next = sampler.sample(spec_l1_.data(), (int) spec_l1_.size());
-                if (next == guess) { ctx_.push_back(guess); next_decoded = true; ++out.accepted_n; }
-                else eng_.reject();
+                if (!accepted.empty()) { next = accepted.front(); accepted.erase(accepted.begin()); }
+                else { next = follow; next_decoded = false; }
                 continue;
-            } else {
-                eng_.decode(next, logits_.data());
-                ctx_.push_back(next);
             }
-            next = sampler.sample(logits_.data(), (int) logits_.size());
+            int32_t toks[3] = {next, -1, -1};
+            const int ng = spec ? eng_.draft_plan(next, toks + 1) : 0;
+            if (ng > 0) {
+                // `next` and the head's guesses for the tokens after it go through the trunk in one pass
+                spec_l1_.resize((size_t) 3 * V);
+                eng_.decode_spec(toks, ng + 1, spec_l1_.data());
+                ctx_.push_back(next);
+                out.drafted_n += ng;
+                int k = 0;
+                int32_t t = sampler.sample(spec_l1_.data(), V);
+                while (k < ng && t == toks[1 + k]) {
+                    ctx_.push_back(t); accepted.push_back(t); ++out.accepted_n; ++k;
+                    t = sampler.sample(spec_l1_.data() + (size_t) k * V, V);
+                }
+                if (k < ng) eng_.reject(ng - k);
+                follow = t;
+                if (!accepted.empty()) { next = accepted.front(); accepted.erase(accepted.begin()); next_decoded = true; }
+                else next = follow;
+                continue;
+            }
+            eng_.decode(next, logits_.data());
+            ctx_.push_back(next);
+            next = sampler.sample(logits_.data(), V);
         }
         if (!aborted && !stopped) {
             std::string c, r;
