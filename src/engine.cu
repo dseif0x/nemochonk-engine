@@ -52,6 +52,7 @@ struct Layer {
 
     // GDP
     Mat wq, wk, wv, wo, wg, alpha, beta;
+    Mat w_gdp;                                 // q | k | v | gate | alpha | beta stacked (views above)
     float *conv_w = nullptr, *ssm_a = nullptr, *dt_b = nullptr, *ssm_norm = nullptr;
     float *conv_state = nullptr, *state = nullptr;
 
@@ -69,6 +70,7 @@ struct Layer {
     // MoE
     float *hc_moe_read = nullptr, *pre_exp_norm = nullptr, *routed_norm = nullptr;
     Mat gate_inp, latent_down, latent_up, up_shexp, down_shexp;
+    Mat w_route;                               // gate_inp | latent_down stacked
     const uint8_t *up_exps = nullptr, *down_exps = nullptr;   // host (mmap), MXFP4
     const float * exp_probs_b = nullptr;                      // host
 
@@ -150,6 +152,8 @@ struct Engine::Impl : Scratch {
     float * ck_h = nullptr;                    // the row of the checkpoint position - 1
     int mtp_pos = 0;                           // positions the MTP head has consumed
     int32_t mtp_ahead = -1;                    // the token it consumed at n_pos, ahead of the trunk
+    bool spec_pipe = getenv("NC_SPEC_PIPE") && atoi(getenv("NC_SPEC_PIPE"));   // experiment: slower, each half reads the dense weights
+    bool moe_early = !getenv("NC_MOE_EARLY") || atoi(getenv("NC_MOE_EARLY"));   // CPU experts overlap the layer's mixer
     bool save_mid = false;                     // this forward pass is a speculative pair
     std::vector<int32_t> hist;                 // tokens by position
     int P = 0;                                 // max GPU pairs per set = Bset * n_used
@@ -244,6 +248,37 @@ struct Engine::Impl : Scratch {
         CU(cudaFree(tmp));
         return m;
     }
+    // Several matrices over the same input as one: rows stacked in one buffer, so that a single
+    // launch computes all of them (per token a launch costs as much as reading 5 MB of weights).
+    // The single matrices become views into it. Empty if the tensors are not FP8 material.
+    Mat mat_stack(const std::vector<std::string> & names, const std::vector<Mat *> & views) {
+        Mat all;
+        if (!opt.fp8) return all;
+        size_t rows = 0; int cols = 0;
+        for (const auto & nm : names) {
+            const Tensor & t = gg.tensor(nm);
+            if (t.type != T_BF16 || t.ne[0] % 32 || (cols && cols != (int) t.ne[0])) return all;
+            cols = (int) t.ne[0]; rows += t.ne[1];
+        }
+        all.type = T_FP8; all.cols = cols; all.rows = (int) rows;
+        all.p = dalloc<uint8_t>(rows * cols); all.ex = dalloc<uint8_t>(rows * cols / 32);
+        size_t r0 = 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            const Tensor & t = gg.tensor(names[i]);
+            const size_t n = t.nelem();
+            void * tmp; CU(cudaMalloc(&tmp, t.nbytes));
+            CU(cudaMemcpy(tmp, t.data, t.nbytes, cudaMemcpyHostToDevice));
+            Mat & v = *views[i];
+            v = Mat();
+            v.type = T_FP8; v.cols = cols; v.rows = (int) t.ne[1];
+            v.p = (uint8_t *) all.p + r0 * cols; v.ex = all.ex + r0 * cols / 32;
+            k_bf16_to_fp8<<<(unsigned) ((n / 32 + 255) / 256), 256>>>((const uint16_t *) tmp, (uint8_t *) v.p, v.ex, n / 32);
+            CU(cudaDeviceSynchronize());
+            CU(cudaFree(tmp));
+            r0 += t.ne[1];
+        }
+        return all;
+    }
     Mat mat(const std::string & name) {
         const Tensor & t = gg.tensor(name);
         if (t.type != T_F32 && t.type != T_BF16) throw std::runtime_error("unsupported dense type: " + name);
@@ -307,14 +342,21 @@ struct Engine::Impl : Scratch {
                 l.hc_attn_write = fvec(b + "hc_attn_write.weight");
                 l.hc_attn_mix = fvec(b + "hc_attn_mix.weight");
             }
-            l.wq = mat(b + "attn_q.weight", opt.fp8);
-            l.wk = mat(b + "attn_k.weight", opt.fp8);
-            l.wv = mat(b + "attn_v.weight", opt.fp8);
+            if (l.recr)
+                l.w_gdp = mat_stack({b + "attn_q.weight", b + "attn_k.weight", b + "attn_v.weight", b + "attn_gate.weight",
+                                     b + "ssm_alpha.weight", b + "ssm_beta.weight"}, {&l.wq, &l.wk, &l.wv, &l.wg, &l.alpha, &l.beta});
+            if (!l.w_gdp.p) {
+                l.wq = mat(b + "attn_q.weight", opt.fp8);
+                l.wk = mat(b + "attn_k.weight", opt.fp8);
+                l.wv = mat(b + "attn_v.weight", opt.fp8);
+            }
             l.wo = mat(b + "attn_output.weight", opt.fp8);
             if (l.recr) {
-                l.wg = mat(b + "attn_gate.weight", opt.fp8);
-                l.alpha = mat(b + "ssm_alpha.weight", opt.fp8);
-                l.beta = mat(b + "ssm_beta.weight", opt.fp8);
+                if (!l.w_gdp.p) {
+                    l.wg = mat(b + "attn_gate.weight", opt.fp8);
+                    l.alpha = mat(b + "ssm_alpha.weight", opt.fp8);
+                    l.beta = mat(b + "ssm_beta.weight", opt.fp8);
+                }
                 // conv weights are stored [K][C] with K fastest: already [C][K]
                 l.conv_w = fvec(b + "ssm_conv1d.weight");
                 l.ssm_a = fvec(b + "ssm_a.weight");
@@ -361,8 +403,11 @@ struct Engine::Impl : Scratch {
                 if (!l.mtp) l.hc_moe_read = fvec(b + "hc_moe_read.weight");
                 l.pre_exp_norm = fvec(b + "ffn_pre_exp_norm.weight");
                 l.routed_norm = fvec(b + "ffn_routed_norm.weight");
-                l.gate_inp = mat(b + "ffn_gate_inp.weight", opt.fp8);
-                l.latent_down = mat(b + "ffn_latent_down.weight", opt.fp8);
+                l.w_route = mat_stack({b + "ffn_gate_inp.weight", b + "ffn_latent_down.weight"}, {&l.gate_inp, &l.latent_down});
+                if (!l.w_route.p) {
+                    l.gate_inp = mat(b + "ffn_gate_inp.weight", opt.fp8);
+                    l.latent_down = mat(b + "ffn_latent_down.weight", opt.fp8);
+                }
                 l.latent_up = mat(b + "ffn_latent_up.weight", opt.fp8);
                 l.up_shexp = mat(b + "ffn_up_shexp.weight", opt.fp8);
                 l.down_shexp = mat(b + "ffn_down_shexp.weight", opt.fp8);
@@ -400,7 +445,7 @@ struct Engine::Impl : Scratch {
         alloc_scratch(*this, Bcap);
         if (has_other) alloc_scratch(other, Bset);
         {
-            const size_t wide = std::max(gC, 12288);
+            const size_t wide = std::max(gC + gH * gV + gH + gH * gR, 12288);
             gemm_init(wide * E, (size_t) Bcap * wide);
             if (cub) {   // one call now, so that cuBLAS takes its workspace before the expert cache takes the rest
                 const float one = 1.0f;
@@ -425,7 +470,7 @@ struct Engine::Impl : Scratch {
     void alloc_scratch(Scratch & s, int cap) {
         const size_t B = cap;
         const size_t C = Bset;                     // attention runs in chunks of Bset queries
-        const size_t wide = std::max(gC, 12288);
+        const size_t wide = std::max(gC + gH * gV + gH + gH * gR, 12288);
         s.streams = dalloc<float>(B * E * S);
         s.cur = dalloc<float>(B * E); s.routed = dalloc<float>(B * E); s.upd = dalloc<float>(B * E);
         s.big = dalloc<float>(B * wide);
@@ -552,7 +597,7 @@ struct Engine::Impl : Scratch {
 
     // ---- kernel launch helpers
     bool fake_hits = getenv("NC_FAKE_HITS") != nullptr;   // every expert call counts as cached (GPU-only cost)
-    int mm_nr = getenv("NC_MM_NR") ? atoi(getenv("NC_MM_NR")) : 4;   // rows per warp in the FP8 matmul
+    int mm_nr = getenv("NC_MM_NR") ? atoi(getenv("NC_MM_NR")) : 2;   // rows per warp in the FP8 matmul
     // y[t] = W x[t] for B tokens (rows of x: xs apart, rows of y: ys apart)
     template <int NB> void mm_part(const Mat & m, const float * x, int xs, float * y, int ys, int groups) {
         const dim3 grid((m.rows + 7) / 8, groups);
@@ -634,6 +679,19 @@ struct Engine::Impl : Scratch {
 
     void gdp(Layer & l, int B) {
         // q | k | v into one channel vector, conv + SiLU, then the delta updates
+        const bool mid = save_mid && active == 0;       // the state after the first token of a speculative pair
+        if (l.w_gdp.p && B < 16) {
+            // a few tokens: all six projections in one launch, a row of `big` is q | k | v | gate | alpha | beta
+            const int cs = l.w_gdp.rows;
+            mm(l.w_gdp, cur, E, big, cs, B);
+            prof("gdp proj");
+            k_gdp_conv<<<nb(gC), 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK, B, mid ? l.sp_conv : nullptr, cs);
+            k_gdp_step<<<gH, 1024>>>(l.state, mixed, gC, big + gC + gH * gV, big + gC + gH * gV + gH, l.dt_b, l.ssm_a, big + gC,
+                                   l.ssm_norm, gout, gH, gD, gV, gR, rms_eps, B, mid ? l.sp_state : nullptr, cs, cs, cs);
+            prof("gdp step");
+            mm(l.wo, gout, gH * gV, upd, E, B);
+            return;
+        }
         mm(l.wq, cur, E, big, gC, B);
         mm(l.wk, cur, E, big + l.wq.rows, gC, B);
         mm(l.wv, cur, E, big + l.wq.rows + l.wk.rows, gC, B);
@@ -641,14 +699,14 @@ struct Engine::Impl : Scratch {
         mm(l.alpha, cur, E, alpha, gH, B);
         mm(l.beta, cur, E, beta, gH * gR, B);
         prof("gdp proj");
-        k_gdp_conv<<<nb(gC), 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK, B, save_mid ? l.sp_conv : nullptr);
+        k_gdp_conv<<<nb(gC), 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK, B, mid ? l.sp_conv : nullptr, gC);
         if (B >= 16 && !save_mid) {
             k_gdp_prep<<<dim3(gH * (gR + 1), B), gD>>>(mixed, gC, alpha, beta, l.dt_b, l.ssm_a, gH, gD, gR);
             k_gdp_chain<<<gH, 1024>>>(l.state, mixed, gC, alpha, beta, gate, gout, gH, gD, gV, gR, B);
             k_gdp_norm<<<dim3(gH, B), gV>>>(gout, l.ssm_norm, gH, gV, rms_eps);
         } else
         k_gdp_step<<<gH, 1024>>>(l.state, mixed, gC, alpha, beta, l.dt_b, l.ssm_a, gate, l.ssm_norm, gout,
-                               gH, gD, gV, gR, rms_eps, B, save_mid ? l.sp_state : nullptr);
+                               gH, gD, gV, gR, rms_eps, B, mid ? l.sp_state : nullptr, gH, gH * gR, gH * gV);
         prof("gdp step");
         mm(l.wo, gout, gH * gV, upd, E, B);
     }
@@ -740,16 +798,24 @@ struct Engine::Impl : Scratch {
     //   moe_front: dense parts, routing, GPU experts launched; returns the CPU job
     //   (the job): experts that are not in VRAM, on the thread pool
     //   moe_back:  combine, norm, latent_up
-    std::function<double()> moe_front(Layer & l, int B) {
+    // the shared expert: needs `cur`, the layer's input after its mixer
+    void moe_shared(Layer & l, int B) {
+        const int nff = l.n_ff_exp;
+        mm(l.up_shexp, cur, E, sh_h, nff, B);
+        k_relu_sqr<<<nb((size_t) B * nff), 256>>>(sh_h, B * nff, clamp);
+        mm(l.down_shexp, sh_h, nff, sh_o, E, B);
+    }
+    std::function<double()> moe_front(Layer & l, int B, bool with_shared = true) {
         const int il = (int) (&l - layers.data());
         const int nff = l.n_ff_exp;
         const int ms = n_expert + n_lat;            // row of moe_logits: router logits | latent
         // GPU: router logits + latent from `routed`; shared expert from `cur`
-        mm(l.gate_inp, routed, E, moe_logits, ms, B);
-        mm(l.latent_down, routed, E, moe_logits + n_expert, ms, B);
-        mm(l.up_shexp, cur, E, sh_h, nff, B);
-        k_relu_sqr<<<nb((size_t) B * nff), 256>>>(sh_h, B * nff, clamp);
-        mm(l.down_shexp, sh_h, nff, sh_o, E, B);
+        if (l.w_route.p) mm(l.w_route, routed, E, moe_logits, ms, B);    // router logits | latent in one launch
+        else {
+            mm(l.gate_inp, routed, E, moe_logits, ms, B);
+            mm(l.latent_down, routed, E, moe_logits + n_expert, ms, B);
+        }
+        if (with_shared) moe_shared(l, B);
         prof("moe dense");
         CU(cudaMemcpy(h_moe, moe_logits, (size_t) B * ms * sizeof(float), cudaMemcpyDeviceToHost));
 
@@ -1034,8 +1100,11 @@ struct Engine::Impl : Scratch {
     // expert pass once for all N tokens of the batch.
     void moe_wide_front(Layer & l, int off, int B) {         // off: first token of the sub-batch
         const int ms = n_expert + n_lat;
-        mm(l.gate_inp, routed, E, moe_logits + (size_t) off * ms, ms, B);
-        mm(l.latent_down, routed, E, moe_logits + (size_t) off * ms + n_expert, ms, B);
+        if (l.w_route.p) mm(l.w_route, routed, E, moe_logits + (size_t) off * ms, ms, B);
+        else {
+            mm(l.gate_inp, routed, E, moe_logits + (size_t) off * ms, ms, B);
+            mm(l.latent_down, routed, E, moe_logits + (size_t) off * ms + n_expert, ms, B);
+        }
         prof("moe dense");
     }
     void moe_wide_tail(Layer & l, int off, int B) {
@@ -1236,11 +1305,15 @@ struct Engine::Impl : Scratch {
     }
 
     // mixer and, where the layer has one, the read for the FFN
-    void layer_mixer(Layer & l) {
+    void layer_mixer(Layer & l) { layer_reads(l); layer_mix(l); }
+    void layer_reads(Layer & l) {
         const int B = nB;
         read(l.hc_attn_read, l.attn_norm, cur, B);
         if (l.n_ff_exp) read(l.hc_moe_read, l.pre_exp_norm, routed, B);   // before the mixer writes
         prof("read/write");
+    }
+    void layer_mix(Layer & l) {
+        const int B = nB;
         if (l.recr) gdp(l, B); else attention(l, B);
         prof(l.recr ? "gdp wo" : "attention");
         write(l.hc_attn_mix, l.hc_attn_write, upd, B);
@@ -1450,7 +1523,10 @@ struct Engine::Impl : Scratch {
         xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
         const bool turbo = turbo_min && B >= turbo_min && !dump;
         if (turbo) { forward_wide(tokens, B, logits_last, logits_all); return; }
-        const bool piped = !turbo && has_other && (B > Bset || (B >= 32 && !dump && !profile));
+        // a speculative pair also runs as two halves of one token: the guess's GPU work overlaps
+        // the CPU experts of the token before it
+        const bool pair = save_mid && B == 2 && spec_pipe && has_other && !dump;
+        const bool piped = !turbo && has_other && (pair || B > Bset || (B >= 32 && !dump && !profile));
         // the MTP head ran ahead on a token that is not the one coming now: its position is redone
         if (has_mtp && mtp_pos > n_pos && tokens[0] != mtp_ahead) mtp_pos = n_pos;
         hb_shift();
@@ -1462,12 +1538,21 @@ struct Engine::Impl : Scratch {
             if (profile) { cudaDeviceSynchronize(); prof_t = now_ms(); }
             for (int il = 0; il < n_layer; ++il) {
                 Layer & l = layers[il];
-                layer_mixer(l);
-                if (l.n_ff_exp) {
+                if (l.n_ff_exp && moe_early) {
+                    // The experts take their input from before the layer's mixer: route first, and the
+                    // CPU experts run while the GPU does the mixer and the shared expert.
+                    layer_reads(l);
+                    std::future<double> fut = std::async(std::launch::async, moe_front(l, B, false));
+                    layer_mix(l);
+                    moe_shared(l, B);
+                    layer_moe_finish(l, fut.get());
+                } else if (l.n_ff_exp) {
+                    layer_mixer(l);
                     const auto job = moe_front(l, B);
                     layer_moe_finish(l, job());
-                } else if (l.n_ff) {
-                    layer_dense_ffn(l);
+                } else {
+                    layer_mixer(l);
+                    if (l.n_ff) layer_dense_ffn(l);
                 }
                 if (dump) {
                     dumps[il].resize((size_t) E * S);

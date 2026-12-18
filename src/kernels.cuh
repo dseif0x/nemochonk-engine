@@ -342,7 +342,7 @@ __global__ void k_scale(float * __restrict__ y, int n, float s) {
 // for B consecutive tokens. state: [C][K-1] previous inputs, oldest first. w: [C][K].
 __global__ void k_gdp_conv(float * __restrict__ state, const float * __restrict__ w,
                            const float * __restrict__ in, float * __restrict__ out, int C, int K, int B,
-                           float * __restrict__ mid) {
+                           float * __restrict__ mid, int in_stride) {
     // mid != nullptr: also store the state after the first token there (speculative decoding)
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -351,7 +351,7 @@ __global__ void k_gdp_conv(float * __restrict__ state, const float * __restrict_
     float s[3];
     for (int k = 0; k < K - 1; ++k) s[k] = sp[k];
     for (int t = 0; t < B; ++t) {
-        const float x = in[(size_t) t * C + c];
+        const float x = in[(size_t) t * in_stride + c];
         float acc = x * wc[K - 1];
         for (int k = 0; k < K - 1; ++k) acc += s[k] * wc[k];
         for (int k = 0; k < K - 2; ++k) s[k] = s[k + 1];
@@ -376,7 +376,8 @@ __global__ void k_gdp_step(float * __restrict__ state, const float * __restrict_
                            const float * __restrict__ dt_b, const float * __restrict__ a,
                            const float * __restrict__ gate, const float * __restrict__ norm_w,
                            float * __restrict__ out, int H, int D, int V, int R, float rms_eps, int B,
-                           float * __restrict__ mid) {
+                           float * __restrict__ mid, int as, int bs, int gs) {
+    // as, bs, gs: values per token in alpha, beta_raw and gate (they may be parts of a wider row)
     // mid != nullptr: also store the state after the first token there (speculative decoding)
     enum { L = 16, W = 8 };        // lanes per row, columns per lane (D = L * W = 128)
     __shared__ float sh[32];
@@ -394,7 +395,7 @@ __global__ void k_gdp_step(float * __restrict__ state, const float * __restrict_
         const float * q = mx + (size_t) h * D;
         const float * k = mx + (size_t) H * D;
         const float * v = mx + (size_t) H * D * (1 + R);
-        const float decay = __expf(softplusf(alpha[tok * H + h] + dt_b[h]) * a[h]);
+        const float decay = __expf(softplusf(alpha[(size_t) tok * as + h] + dt_b[h]) * a[h]);
         for (int i = 0; i < W; ++i) m[i] *= decay;
 
         for (int r = 0; r <= R; ++r) {
@@ -410,11 +411,11 @@ __global__ void k_gdp_step(float * __restrict__ state, const float * __restrict_
             for (int i = 0; i < W; ++i) { kk[i] = kq[c0 + i]; sum += m[i] * kk[i]; }
             sum = half_warp_sum(sum);
             if (r < R) {
-                const float beta = sigmoidf(beta_raw[tok * H * R + r * H + h]);
+                const float beta = sigmoidf(beta_raw[(size_t) tok * bs + r * H + h]);
                 const float d = (v[(size_t) (r * H + h) * V + row] - sum) * beta;
                 for (int i = 0; i < W; ++i) m[i] += d * kk[i];
             } else {
-                const float o = sum * rsqrtf((float) D) * silu(gate[(size_t) tok * H * V + h * V + row]);
+                const float o = sum * rsqrtf((float) D) * silu(gate[(size_t) tok * gs + h * V + row]);
                 if (ln == 0) ob[row] = o;
             }
             __syncthreads();
