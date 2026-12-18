@@ -14,6 +14,7 @@ struct EngineOptions {
     int expert_cache_mb = -1;      // VRAM for hot experts; -1: whatever is free, 0: off
     bool fp8 = true;               // dense weights as FP8 E4M3 blocks (the trained format) instead of BF16
     bool fp8_head = true;          // also the output head
+    bool mtp = true;               // load the MTP head (layer after the trunk) for speculative decoding
     std::string hot_file;          // expert usage, loaded at start (preload) and saved at exit
 };
 
@@ -45,6 +46,16 @@ public:
     void decode(int32_t token, float * logits);
     // Batched (prefill): logits_last [n_vocab] of the final token, logits_all [n][n_vocab]; either may be null.
     void decode(const int32_t * tokens, int n, float * logits_last, float * logits_all = nullptr);
+
+    // Speculative decoding with the model's MTP head.
+    //   draft(next):  `next` is the token about to be decoded; returns the head's guess for the one after it.
+    //   decode_spec(next, guess, l_next, l_guess): both in one pass; l_next are the logits after `next`
+    //                 (they decide whether the guess holds), l_guess the logits after the guess.
+    //   reject():     the guess was wrong: drop it again (the state is as after `next`).
+    bool has_mtp() const;
+    int32_t draft(int32_t next);
+    void decode_spec(int32_t next, int32_t guess, float * logits_next, float * logits_guess);
+    void reject();
 
     // Debug: copy of the residual streams [n_embd][3] after layer il of the last decode.
     void set_dump_layers(bool on);

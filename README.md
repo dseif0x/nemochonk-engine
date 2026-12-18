@@ -22,7 +22,7 @@ long context.
 | Tokenizer (tekken BPE), token-for-token equal to llama.cpp | done |
 | Chat template, rendered to token ids in C++ | done |
 | OpenAI-compatible server with prompt reuse across turns | done |
-| MTP head (speculative decoding) | planned |
+| Speculative decoding with the model's own MTP head | done |
 
 ## Numbers
 
@@ -30,7 +30,7 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, short context | 43 tok/s (36 to 40 in fresh chats through the server) | 20.5 tok/s |
+| Generation, short context | 50 tok/s with speculation, 43 without (44 and 41 in fresh chats through the server) | 20.5 tok/s |
 | Generation at 29K context | 34 tok/s | 1.3 tok/s at 26K |
 | Prefill (batch 256) | 245 tok/s (262 at batch 512) | 294 tok/s |
 | VRAM | 11.5 GB (4.3 dense, 6.6 expert cache) | 11.4 GB |
@@ -48,6 +48,17 @@ How the speed came about, each step measured on a 1,600-token text:
 | hot experts in VRAM, native MXFP4 kernel (59 % of calls) | 29.3 tok/s |
 | FP8 dense: half the bandwidth, room for 2,100 experts (73 % of calls) | 40.6 tok/s |
 | batched engine, CPU misses split over the cores | 43.5 tok/s |
+| speculative decoding with the MTP head (67 % of guesses accepted) | 50.2 tok/s |
+
+Speculative decoding: the model ships a small extra layer (MTP, `blk.40`) that
+predicts the token after next from the trunk's last state. The engine lets it
+guess one token ahead and then runs the real token and the guess through the
+trunk as one batch of two, which costs about 1.3 times a single token. If the
+trunk picks the same token as the guess (60 to 75 % of the time), two tokens are
+done. If not, the recurrent layers fall back to the state they saved after the
+first token, so a wrong guess never changes the output: with temperature 0 the
+tokens are identical with and without speculation, with sampling the token is
+drawn from the trunk's distribution as usual and the guess only has to match it.
 
 ## How the model is split
 
@@ -102,7 +113,8 @@ the targets. The model is the llama.cpp GGUF made with
 - Options: `--ctx N` (each 1,000 tokens of context cost 20 MB of VRAM, taken
   from the expert cache), `--batch N`, `--threads N`, `--alias name`,
   `--api-key k` (or `NC_API_KEY`), `--reasoning-effort low|high|max` (default for
-  requests that do not say), `--expert-cache-mb N`, `--bf16`.
+  requests that do not say), `--expert-cache-mb N`, `--no-spec` (no speculative decoding), `--bf16`.
+- `timings.draft_n` and `timings.draft_n_accepted` in the response count the guesses.
 
 ## nc-run
 
@@ -114,7 +126,8 @@ Token ids in, token ids out, for benchmarks and checks:
 
 Options: `--tokens-file f`, `--batch N` (prefill batch, default 256), `--ctx N`,
 `--threads N` (physical cores), `--expert-cache-mb N` (0 turns the VRAM cache off),
-`--hot-file f`, `--bf16`, `--bf16-head`, `--dump-logits f`, `--dump-layers f`.
+`--hot-file f`, `--spec` (generate with speculative decoding), `--no-mtp` (do not load
+the MTP layer), `--bf16`, `--bf16-head`, `--dump-logits f`, `--dump-layers f`.
 `NC_PROFILE=1` prints the time per stage, `NC_PREFAULT=1` faults the model in at start.
 
 ## Correctness
@@ -130,6 +143,9 @@ logits, the residual streams per layer and the MoE intermediates; `tools/compare
 - Same experts in the same order; argmax equal at 19 of 20 positions, the one
   difference is a near tie; logit cosine 0.997 to 1.0.
 - Batch sizes 1, 8, 32 and 256 (pipelined) agree to 1e-6 on 601 positions.
+- Speculative decoding: 200 greedy tokens are identical with and without it. The
+  MTP layer itself has not been compared with llama.cpp; a wrong MTP layer could
+  only lower the acceptance rate, not change the output.
 - Tokenizer: identical ids to `llama-tokenize` on 150,000 tokens of prose, code
   and an edge-case file (numbers, mixed case, scripts, emoji, whitespace runs).
 - Chat template: `tools/template_check.py` renders requests with the original

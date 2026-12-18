@@ -61,6 +61,14 @@ struct Layer {
     Mat gate_inp, latent_down, latent_up, up_shexp, down_shexp;
     const uint8_t *up_exps = nullptr, *down_exps = nullptr;   // host (mmap), MXFP4
     const float * exp_probs_b = nullptr;                      // host
+
+    // state after the first token of a speculative pair (swapped in on reject)
+    float *sp_conv = nullptr, *sp_state = nullptr;
+
+    // MTP head (the layer after the trunk): no streams, own norms
+    bool mtp = false;
+    Mat eh_proj;
+    float *enorm = nullptr, *hnorm = nullptr, *shared_head_norm = nullptr;
 };
 
 } // namespace
@@ -123,6 +131,15 @@ struct Engine::Impl : Scratch {
     std::vector<int32_t> xc_owner;             // slot -> layer*n_expert+expert
     std::vector<float> xc_count;               // decayed use counts, [layer][expert]
     int xc_fill_budget = 0, xc_swap_budget = 0;
+    // MTP head / speculative decoding
+    bool has_mtp = false;
+    float * hbuf = nullptr;                    // trunk output states: row r = position hb_first + r
+    int hb_first = -1;
+    float * ck_h = nullptr;                    // the row of the checkpoint position - 1
+    int mtp_pos = 0;                           // positions the MTP head has consumed
+    int32_t mtp_ahead = -1;                    // the token it consumed at n_pos, ahead of the trunk
+    bool save_mid = false;                     // this forward pass is a speculative pair
+    std::vector<int32_t> hist;                 // tokens by position
     int P = 0;                                 // max GPU pairs per set = Bset * n_used
     Scratch other;                             // the second set (pipelined prefill)
     bool has_other = false;
@@ -246,17 +263,26 @@ struct Engine::Impl : Scratch {
         const auto ffe = gg.arr_i(a + "expert_feed_forward_length");
 
         const double t0 = now_ms();
-        layers.resize(n_layer);
-        for (int il = 0; il < n_layer; ++il) {
+        has_mtp = opt.mtp && n_all == n_layer + 1 && kv_heads[n_layer] != 0 && ffe[n_layer] != 0;
+        layers.resize(has_mtp ? n_layer + 1 : n_layer);
+        for (int il = 0; il < (int) layers.size(); ++il) {
             Layer & l = layers[il];
             const std::string b = "blk." + std::to_string(il) + ".";
+            l.mtp = il >= n_layer;
             l.recr = kv_heads[il] == 0;
             l.n_ff = (int) ff[il];
             l.n_ff_exp = (int) ffe[il];
             l.attn_norm = fvec(b + "attn_norm.weight");
-            l.hc_attn_read = fvec(b + "hc_attn_read.weight");
-            l.hc_attn_write = fvec(b + "hc_attn_write.weight");
-            l.hc_attn_mix = fvec(b + "hc_attn_mix.weight");
+            if (l.mtp) {
+                l.enorm = fvec(b + "nextn.enorm.weight");
+                l.hnorm = fvec(b + "nextn.hnorm.weight");
+                l.shared_head_norm = fvec(b + "nextn.shared_head_norm.weight");
+                l.eh_proj = mat(b + "nextn.eh_proj.weight", opt.fp8);
+            } else {
+                l.hc_attn_read = fvec(b + "hc_attn_read.weight");
+                l.hc_attn_write = fvec(b + "hc_attn_write.weight");
+                l.hc_attn_mix = fvec(b + "hc_attn_mix.weight");
+            }
             l.wq = mat(b + "attn_q.weight", opt.fp8);
             l.wk = mat(b + "attn_k.weight", opt.fp8);
             l.wv = mat(b + "attn_v.weight", opt.fp8);
@@ -272,6 +298,10 @@ struct Engine::Impl : Scratch {
                 l.ssm_norm = fvec(b + "ssm_norm.weight");
                 l.conv_state = dalloc<float>((size_t) gC * (gK - 1));
                 l.state = dalloc<float>((size_t) gH * gV * gD);
+                if (has_mtp) {
+                    l.sp_conv = dalloc<float>((size_t) gC * (gK - 1));
+                    l.sp_state = dalloc<float>((size_t) gH * gV * gD);
+                }
             } else {
                 l.idx_qb = mat(b + "indexer.attn_q_b.weight", opt.fp8);
                 l.idx_k = mat(b + "indexer.attn_k.weight", opt.fp8);
@@ -286,16 +316,18 @@ struct Engine::Impl : Scratch {
             }
             if (l.n_ff || l.n_ff_exp) {
                 l.ffn_norm = fvec(b + "ffn_norm.weight");
-                l.hc_ffn_read = fvec(b + "hc_ffn_read.weight");
-                l.hc_ffn_write = fvec(b + "hc_ffn_write.weight");
-                l.hc_ffn_mix = fvec(b + "hc_ffn_mix.weight");
+                if (!l.mtp) {
+                    l.hc_ffn_read = fvec(b + "hc_ffn_read.weight");
+                    l.hc_ffn_write = fvec(b + "hc_ffn_write.weight");
+                    l.hc_ffn_mix = fvec(b + "hc_ffn_mix.weight");
+                }
             }
             if (l.n_ff) {
                 l.ffn_up = mat(b + "ffn_up.weight", opt.fp8);
                 l.ffn_down = mat(b + "ffn_down.weight", opt.fp8);
             }
             if (l.n_ff_exp) {
-                l.hc_moe_read = fvec(b + "hc_moe_read.weight");
+                if (!l.mtp) l.hc_moe_read = fvec(b + "hc_moe_read.weight");
                 l.pre_exp_norm = fvec(b + "ffn_pre_exp_norm.weight");
                 l.routed_norm = fvec(b + "ffn_routed_norm.weight");
                 l.gate_inp = mat(b + "ffn_gate_inp.weight", opt.fp8);
@@ -333,6 +365,8 @@ struct Engine::Impl : Scratch {
         alloc_scratch(*this);
         if (has_other) alloc_scratch(other);
         logits_d = dalloc<float>((size_t) head_B * V);
+        hbuf = dalloc<float>((size_t) (Bmax + 2) * E);
+        ck_h = dalloc<float>(E);
         CU(cudaDeviceSynchronize());
         fprintf(stderr, "nemochonk: %d layers, %.2f GiB on the GPU, loaded in %.1f s\n",
                 n_layer, dev_bytes / 1073741824.0, (now_ms() - t0) / 1000.0);
@@ -509,9 +543,9 @@ struct Engine::Impl : Scratch {
         mm(l.alpha, cur, E, alpha, gH, B);
         mm(l.beta, cur, E, beta, gH * gR, B);
         prof("gdp proj");
-        k_gdp_conv<<<nb(gC), 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK, B);
+        k_gdp_conv<<<nb(gC), 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK, B, save_mid ? l.sp_conv : nullptr);
         k_gdp_step<<<gH, 1024>>>(l.state, mixed, gC, alpha, beta, l.dt_b, l.ssm_a, gate, l.ssm_norm, gout,
-                               gH, gD, gV, gR, rms_eps, B);
+                               gH, gD, gV, gR, rms_eps, B, save_mid ? l.sp_state : nullptr);
         prof("gdp step");
         mm(l.wo, gout, gH * gV, upd, E, B);
     }
@@ -730,6 +764,10 @@ struct Engine::Impl : Scratch {
 
     // ---- one batch through the layers
     void embed(const int32_t * tokens, int B, int position) {
+        upload_embd(tokens, B, position);
+        k_init_streams<<<nb((size_t) B * E), 256>>>(streams, emb_d, B * E, S);
+    }
+    void upload_embd(const int32_t * tokens, int B, int position) {
         nB = B; pos0 = position;
         for (int t = 0; t < B; ++t) {
             if (tokens[t] < 0 || tokens[t] >= V) throw std::runtime_error("token out of range");
@@ -741,7 +779,6 @@ struct Engine::Impl : Scratch {
             }
         }
         CU(cudaMemcpy(emb_d, h_emb, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice));
-        k_init_streams<<<nb((size_t) B * E), 256>>>(streams, emb_d, B * E, S);
     }
 
     // mixer and, where the layer has one, the read for the FFN
@@ -784,9 +821,102 @@ struct Engine::Impl : Scratch {
         use(back);
     }
 
+    // the trunk's output state of the active set's tokens: into cur, and kept in hbuf for the MTP head
+    void trunk_out(int row0) {
+        read(hc_head_read, output_norm, cur, nB);
+        prof("read/write");
+        if (has_mtp) CU(cudaMemcpy(hbuf + (size_t) row0 * E, cur, (size_t) nB * E * sizeof(float), cudaMemcpyDeviceToDevice));
+    }
+    // before a forward pass at n_pos: row 0 becomes the state of position n_pos - 1
+    void hb_shift() {
+        if (!has_mtp) return;
+        if (n_pos == 0) {
+            CU(cudaMemset(hbuf, 0, (size_t) E * sizeof(float)));
+        } else {
+            const int r = n_pos - 1 - hb_first;
+            if (r < 0 || r > Bmax + 1) throw std::runtime_error("MTP: lost the previous output state");
+            if (r != 0) CU(cudaMemcpy(hbuf, hbuf + (size_t) r * E, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));
+        }
+        hb_first = n_pos - 1;
+    }
+
+    // The MTP head over the next n positions it has not seen, pairing each token with the trunk
+    // state of the position before it. logits: [V] after the last one, or null.
+    void mtp_run(const int32_t * toks, int n, float * logits) {
+        Layer & l = layers[n_layer];
+        use(0);
+        for (int i = 0; i < n; i += Bset) {
+            const int B = std::min(Bset, n - i);
+            const int p0 = mtp_pos;
+            const int hr = p0 - 1 - hb_first;
+            if (hr < 0 || hr + B > Bmax + 2) throw std::runtime_error("MTP: output states not available");
+            upload_embd(toks + i, B, p0);
+            float * x0 = streams, * res = streams + (size_t) B * E;
+            k_rms_norm_s<<<B, 1024>>>(emb_d, E, l.enorm, big, 2 * E, E, rms_eps);
+            k_rms_norm_s<<<B, 1024>>>(hbuf + (size_t) hr * E, E, l.hnorm, big + E, 2 * E, E, rms_eps);
+            mm(l.eh_proj, big, 2 * E, x0, E, B);
+            k_rms_norm<<<B, 1024>>>(x0, l.attn_norm, cur, E, rms_eps);
+            attention(l, B);
+            k_sum<<<nb((size_t) B * E), 256>>>(res, x0, upd, B * E);
+            k_rms_norm<<<B, 1024>>>(res, l.ffn_norm, cur, E, rms_eps);
+            k_rms_norm<<<B, 1024>>>(x0, l.pre_exp_norm, routed, E, rms_eps);
+            xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
+            const auto job = moe_front(l, B);
+            moe_back(l, B, job());
+            mtp_pos += B;
+            if (logits && i + B == n) {
+                k_add<<<nb(E), 256>>>(res + (size_t) (B - 1) * E, upd + (size_t) (B - 1) * E, E);
+                k_rms_norm<<<1, 1024>>>(res + (size_t) (B - 1) * E, l.shared_head_norm, cur, E, rms_eps);
+                mm(out_head, cur, E, logits_d, V, 1);
+                CU(cudaMemcpy(logits, logits_d, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost));
+            }
+        }
+        prof("mtp");
+    }
+    // bring the MTP head up to the trunk
+    void mtp_catch_up() {
+        if (!has_mtp) return;
+        if (mtp_pos > n_pos) { mtp_pos = n_pos; return; }     // it was ahead and the trunk went elsewhere
+        if (mtp_pos < n_pos) mtp_run(hist.data() + mtp_pos, n_pos - mtp_pos, nullptr);
+    }
+
+    int32_t draft(int32_t next) {
+        if (!has_mtp) throw std::runtime_error("no MTP head");
+        if (mtp_pos > n_pos) mtp_pos = n_pos;
+        // positions whose trunk state is gone (decoded without drafting) are skipped: the head's
+        // attention then has holes there, which costs accuracy but nothing else
+        if (mtp_pos < hb_first + 1) mtp_pos = hb_first + 1;
+        mtp_toks.assign(hist.begin() + mtp_pos, hist.begin() + n_pos);
+        mtp_toks.push_back(next);
+        mtp_logits.resize(V);
+        mtp_run(mtp_toks.data(), (int) mtp_toks.size(), mtp_logits.data());
+        mtp_ahead = next;
+        return (int32_t) (std::max_element(mtp_logits.begin(), mtp_logits.end()) - mtp_logits.begin());
+    }
+    void decode_spec(int32_t next, int32_t guess, float * l_next, float * l_guess) {
+        const int32_t pair[2] = {next, guess};
+        spec_logits.resize((size_t) 2 * V);
+        save_mid = true;
+        try { forward(pair, 2, nullptr, spec_logits.data()); } catch (...) { save_mid = false; throw; }
+        save_mid = false;
+        memcpy(l_next, spec_logits.data(), (size_t) V * sizeof(float));
+        memcpy(l_guess, spec_logits.data() + V, (size_t) V * sizeof(float));
+    }
+    void reject() {
+        for (auto & l : layers) {
+            if (!l.recr) continue;
+            std::swap(l.conv_state, l.sp_conv);
+            std::swap(l.state, l.sp_state);
+        }
+        n_pos -= 1;
+        hist.resize(n_pos);
+    }
+    std::vector<int32_t> mtp_toks;
+    std::vector<float> mtp_logits, spec_logits;
+
     void head(int B, float * logits_last, float * logits_all, int all_off) {
+        // cur holds the head input of the B tokens (trunk_out)
         if (logits_all) {
-            read(hc_head_read, output_norm, cur, B);
             for (int t = 0; t < B; t += head_B) {       // the head a few tokens at a time: [head_B][V] scratch
                 const int nb_ = std::min(head_B, B - t);
                 mm(out_head, cur + (size_t) t * E, E, logits_d, V, nb_);
@@ -794,8 +924,6 @@ struct Engine::Impl : Scratch {
             }
             if (logits_last) memcpy(logits_last, logits_all + (size_t) (all_off + B - 1) * V, (size_t) V * sizeof(float));
         } else if (logits_last) {
-            read(hc_head_read, output_norm, cur, B);
-            prof("read/write");
             mm(out_head, cur + (size_t) (B - 1) * E, E, logits_d, V, 1);
             prof("head");
             CU(cudaMemcpy(logits_last, logits_d, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost));
@@ -810,6 +938,9 @@ struct Engine::Impl : Scratch {
         const double e0 = tm.expert_ms;
         xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
         const bool piped = has_other && (B > Bset || (B >= 32 && !dump && !profile));
+        // the MTP head ran ahead on a token that is not the one coming now: its position is redone
+        if (has_mtp && mtp_pos > n_pos && tokens[0] != mtp_ahead) mtp_pos = n_pos;
+        hb_shift();
         if (!piped) {
             if (B > Bset) throw std::runtime_error("batch too large for one set");
             use(0);
@@ -831,6 +962,7 @@ struct Engine::Impl : Scratch {
                                   cudaMemcpyDeviceToHost));
                 }
             }
+            trunk_out(1);
             head(B, logits_last, logits_all, 0);
         } else {
             // Two halves, one behind the other: while the CPU computes the experts of one
@@ -857,11 +989,14 @@ struct Engine::Impl : Scratch {
                 }
             }
             finish_pending();
-            if (logits_all) { use(0); head(nA, nullptr, logits_all, 0); }
-            use(1);
+            use(0); trunk_out(1);
+            if (logits_all) head(nA, nullptr, logits_all, 0);
+            use(1); trunk_out(1 + nA);
             head(B - nA, logits_last, logits_all, nA);
         }
         if (!logits_last && !logits_all) CU(cudaDeviceSynchronize());
+        hist.resize(n_pos);
+        hist.insert(hist.end(), tokens, tokens + B);
         n_pos += B;
         const uint64_t before = tm.tokens;
         tm.tokens += B;
@@ -875,6 +1010,7 @@ struct Engine::Impl : Scratch {
             const int B = std::min(Bmax, n - i);
             const bool last = i + B == n;
             forward(tokens + i, B, last ? logits_last : nullptr, logits_all ? logits_all + (size_t) i * V : nullptr);
+            if (B > 1) mtp_catch_up();     // prefill; single tokens are caught up by the next draft()
         }
     }
 
@@ -895,6 +1031,10 @@ struct Engine::Impl : Scratch {
             CU(cudaMemcpy(ck_state[i], layers[i].state, sb, cudaMemcpyDeviceToDevice));
         }
         ck_pos = n_pos;
+        if (has_mtp && n_pos > 0) {
+            mtp_catch_up();
+            CU(cudaMemcpy(ck_h, hbuf + (size_t) (n_pos - 1 - hb_first) * E, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));
+        }
     }
     bool rollback() {
         if (ck_pos < 0) return false;
@@ -905,11 +1045,18 @@ struct Engine::Impl : Scratch {
             CU(cudaMemcpy(layers[i].state, ck_state[i], sb, cudaMemcpyDeviceToDevice));
         }
         n_pos = ck_pos;
+        hist.resize(n_pos);
+        if (has_mtp && n_pos > 0) {
+            CU(cudaMemcpy(hbuf, ck_h, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));
+            hb_first = n_pos - 1;
+            mtp_pos = std::min(mtp_pos, n_pos);
+        }
         return true;
     }
 
     void reset() {
         ck_pos = -1;
+        hist.clear(); mtp_pos = 0; hb_first = -1;
         n_pos = 0;
         for (auto & l : layers) {
             if (l.recr) {
@@ -927,6 +1074,10 @@ int Engine::n_embd() const { return p_->E; }
 int Engine::pos() const { return p_->n_pos; }
 void Engine::reset() { p_->reset(); }
 void Engine::checkpoint() { p_->checkpoint(); }
+bool Engine::has_mtp() const { return p_->has_mtp; }
+int32_t Engine::draft(int32_t next) { return p_->draft(next); }
+void Engine::decode_spec(int32_t next, int32_t guess, float * a, float * b) { p_->decode_spec(next, guess, a, b); }
+void Engine::reject() { p_->reject(); }
 bool Engine::rollback() { return p_->rollback(); }
 int Engine::checkpoint_pos() const { return p_->ck_pos; }
 int Engine::n_ctx() const { return p_->opt.n_ctx; }

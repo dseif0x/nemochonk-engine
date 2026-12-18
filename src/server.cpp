@@ -52,13 +52,13 @@ struct GenResult {
     std::string content, reasoning;
     std::vector<nc::OutputParser::ToolCall> calls;
     std::string finish = "stop";
-    int prompt_n = 0, cached_n = 0, predicted_n = 0;
+    int prompt_n = 0, cached_n = 0, predicted_n = 0, drafted_n = 0, accepted_n = 0;
     double prompt_ms = 0, predicted_ms = 0;
 };
 
 class Session {
 public:
-    Session(const nc::EngineOptions & opt) : eng_(opt), tok_(eng_.gguf()), logits_(eng_.n_vocab()) {}
+    Session(const nc::EngineOptions & opt, bool spec) : eng_(opt), tok_(eng_.gguf()), logits_(eng_.n_vocab()), spec_(spec) {}
 
     const nc::Tokenizer & tok() const { return tok_; }
     int n_ctx() const { return eng_.n_ctx(); }
@@ -96,23 +96,44 @@ public:
 
         nc::Sampler sampler(rq.sampling);
         nc::OutputParser parser(tok_);
-        int budget = eng_.n_ctx() - n_prompt - 1;
+        int budget = eng_.n_ctx() - n_prompt - 2;
         if (rq.max_tokens >= 0) budget = std::min(budget, rq.max_tokens);
         size_t max_stop = 0;
         for (const auto & s : rq.stop) max_stop = std::max(max_stop, s.size());
         std::string held;            // content not yet sent: may be the start of a stop string
         bool stopped = false, aborted = false;
         out.finish = "length";
-        for (int i = 0; i < budget; ++i) {
-            const int32_t id = sampler.sample(logits_.data(), (int) logits_.size());
-            if (id == tok_.eos()) { out.finish = "stop"; break; }
+        // `next` is the token to emit; with speculation it may already be in the engine
+        // (an accepted guess), then logits_ are the ones after it.
+        const bool spec = spec_ && eng_.has_mtp();
+        int32_t next = sampler.sample(logits_.data(), (int) logits_.size());
+        bool next_decoded = false;
+        for (int i = 0;; ++i) {
+            if (next == tok_.eos()) { out.finish = "stop"; break; }
+            if (i >= budget) break;
             ++out.predicted_n;
             std::string c, r;
-            parser.feed(id, c, r);
+            parser.feed(next, c, r);
             if (!emit(rq, out, held, max_stop, c, r, false, stopped, on_delta)) { aborted = true; break; }
             if (stopped) { out.finish = "stop"; break; }
-            eng_.decode(id, logits_.data());
-            ctx_.push_back(id);
+            if (next_decoded) {
+                next_decoded = false;
+            } else if (spec && eng_.pos() + 2 <= eng_.n_ctx()) {
+                // the MTP head guesses the token after `next`; both go through the trunk in one pass
+                const int32_t guess = eng_.draft(next);
+                spec_l1_.resize(logits_.size());
+                eng_.decode_spec(next, guess, spec_l1_.data(), logits_.data());
+                ctx_.push_back(next);
+                ++out.drafted_n;
+                next = sampler.sample(spec_l1_.data(), (int) spec_l1_.size());
+                if (next == guess) { ctx_.push_back(guess); next_decoded = true; ++out.accepted_n; }
+                else eng_.reject();
+                continue;
+            } else {
+                eng_.decode(next, logits_.data());
+                ctx_.push_back(next);
+            }
+            next = sampler.sample(logits_.data(), (int) logits_.size());
         }
         if (!aborted && !stopped) {
             std::string c, r;
@@ -123,9 +144,9 @@ public:
         if (!out.calls.empty() && out.finish == "stop") out.finish = "tool_calls";
         out.predicted_ms = now_ms() - t1;
         const nc::Timings & tm = eng_.timings();
-        fprintf(stderr, "request: prompt %d tokens (%d cached) in %.2f s, generated %d in %.2f s (%.1f tok/s), experts on GPU %.0f %%\n",
+        fprintf(stderr, "request: prompt %d tokens (%d cached) in %.2f s, generated %d in %.2f s (%.1f tok/s), guesses accepted %d/%d, experts on GPU %.0f %%\n",
                 out.prompt_n, out.cached_n, out.prompt_ms / 1000, out.predicted_n, out.predicted_ms / 1000,
-                out.predicted_n * 1000.0 / std::max(1.0, out.predicted_ms),
+                out.predicted_n * 1000.0 / std::max(1.0, out.predicted_ms), out.accepted_n, out.drafted_n,
                 100.0 * (tm.expert_hits - last_hits_) / std::max<uint64_t>(1, tm.expert_calls - last_calls_));
         last_hits_ = tm.expert_hits; last_calls_ = tm.expert_calls;
         return out;
@@ -167,7 +188,8 @@ private:
 
     nc::Engine eng_;
     nc::Tokenizer tok_;
-    std::vector<float> logits_;
+    std::vector<float> logits_, spec_l1_;
+    bool spec_ = true;
     std::vector<int32_t> ctx_;       // the tokens the engine state stands for
     std::mutex mu_;
     uint64_t last_hits_ = 0, last_calls_ = 0;
@@ -200,7 +222,8 @@ json usage_of(const GenResult & r) {
 json timings_of(const GenResult & r) {
     return {{"prompt_n", r.prompt_n - r.cached_n}, {"prompt_ms", r.prompt_ms}, {"cache_n", r.cached_n},
             {"predicted_n", r.predicted_n}, {"predicted_ms", r.predicted_ms},
-            {"predicted_per_second", r.predicted_n * 1000.0 / std::max(1.0, r.predicted_ms)}};
+            {"predicted_per_second", r.predicted_n * 1000.0 / std::max(1.0, r.predicted_ms)},
+            {"draft_n", r.drafted_n}, {"draft_n_accepted", r.accepted_n}};
 }
 
 json tool_calls_json(const std::vector<nc::OutputParser::ToolCall> & calls, bool with_index) {
@@ -223,6 +246,7 @@ int main(int argc, char ** argv) {
     opt.n_ctx = 32768;
     std::string host = "127.0.0.1", alias = "nemochonk-nano", api_key, default_effort = "high";
     int port = 8080;
+    bool spec = true;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(1); } return argv[++i]; };
@@ -238,19 +262,21 @@ int main(int argc, char ** argv) {
         else if (a == "--api-key") api_key = next();
         else if (a == "--reasoning-effort") default_effort = next();
         else if (a == "--bf16") opt.fp8 = false;
+        else if (a == "--no-spec") spec = false;
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
+    opt.mtp = spec;
     if (const char * k = getenv("NC_API_KEY")) if (api_key.empty()) api_key = k;
     if (opt.model_path.empty()) {
         fprintf(stderr, "usage: nc-server -m model.gguf [--host H] [--port N] [--ctx N] [--batch N] [--threads N]\n"
                         "                 [--hot-file f] [--expert-cache-mb N] [--alias name] [--api-key k]\n"
-                        "                 [--reasoning-effort low|high|max] [--bf16]\n");
+                        "                 [--reasoning-effort low|high|max] [--no-spec] [--bf16]\n");
         return 1;
     }
 
     std::unique_ptr<Session> session;
     try {
-        session = std::make_unique<Session>(opt);
+        session = std::make_unique<Session>(opt, spec);
     } catch (const std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

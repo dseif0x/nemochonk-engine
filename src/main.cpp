@@ -20,6 +20,7 @@ int main(int argc, char ** argv) {
     std::string tokens_arg, dump_logits, dump_layers;
     int n_gen = 0;
     size_t n_batch = 0;
+    bool spec = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(1); } return argv[++i]; };
@@ -34,6 +35,8 @@ int main(int argc, char ** argv) {
             fclose(f);
         }
         else if (a == "--expert-cache-mb") opt.expert_cache_mb = atoi(next().c_str());
+        else if (a == "--spec") spec = true;
+        else if (a == "--no-mtp") opt.mtp = false;
         else if (a == "--batch") opt.n_batch = atoi(next().c_str());
         else if (a == "--bf16") opt.fp8 = false;
         else if (a == "--bf16-head") opt.fp8_head = false;
@@ -45,7 +48,7 @@ int main(int argc, char ** argv) {
     }
     if (opt.model_path.empty() || tokens_arg.empty()) {
         fprintf(stderr, "usage: nc-run -m model.gguf --tokens 1,2,3 [--gen N] [--ctx N] [--threads N]\n"
-                        "              [--tokens-file f] [--expert-cache-mb N] [--hot-file f] [--batch N] [--bf16] [--bf16-head]\n"
+                        "              [--tokens-file f] [--expert-cache-mb N] [--hot-file f] [--batch N] [--spec] [--no-mtp] [--bf16] [--bf16-head]\n"
                         "              [--dump-logits file] [--dump-layers file]\n");
         return 1;
     }
@@ -92,12 +95,31 @@ int main(int argc, char ** argv) {
             const nc::Timings before = eng.timings();
             t0 = now_ms();
             printf("generated:");
+            int n_draft = 0, n_accept = 0;
+            std::vector<float> l1(logits.size()), l2(logits.size());
             for (int i = 0; i < n_gen; ++i) {
                 printf(" %d", best);
                 fflush(stdout);
-                eng.decode(best, logits.data());
-                best = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+                if (!spec) {
+                    eng.decode(best, logits.data());
+                    best = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+                    continue;
+                }
+                // speculative: the MTP head guesses the token after `best`, both go through together
+                const int32_t guess = eng.draft(best);
+                eng.decode_spec(best, guess, l1.data(), l2.data());
+                const int next = (int) (std::max_element(l1.begin(), l1.end()) - l1.begin());
+                ++n_draft;
+                if (next == guess) {
+                    ++n_accept; ++i;
+                    printf(" %d", guess);
+                    best = (int) (std::max_element(l2.begin(), l2.end()) - l2.begin());
+                } else {
+                    eng.reject();
+                    best = next;
+                }
             }
+            if (spec) fprintf(stderr, "\nspeculation: %d of %d guesses accepted (%.0f %%)\n", n_accept, n_draft, 100.0 * n_accept / std::max(1, n_draft));
             t1 = now_ms();
             const nc::Timings & tm = eng.timings();
             printf("\n");

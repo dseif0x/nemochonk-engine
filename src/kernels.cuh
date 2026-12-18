@@ -247,6 +247,23 @@ __global__ void k_rms_norm(const float * __restrict__ x, const float * __restric
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = x[i] * sc * w[i];
 }
 
+// the same with row strides: y + t*ys = rms_norm(x + t*xs) * w
+__global__ void k_rms_norm_s(const float * __restrict__ x, int xs, const float * __restrict__ w,
+                             float * __restrict__ y, int ys, int n, float eps) {
+    __shared__ float sh[32];
+    x += (size_t) blockIdx.x * xs; y += (size_t) blockIdx.x * ys;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += x[i] * x[i];
+    const float sc = rsqrtf(block_sum(ss, sh) / n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = x[i] * sc * w[i];
+}
+
+// y = a + b
+__global__ void k_sum(float * __restrict__ y, const float * __restrict__ a, const float * __restrict__ b, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = a[i] + b[i];
+}
+
 // y[t] = (x[t] - mean) / sqrt(var + eps) * w + b   (one block per token)
 __global__ void k_layer_norm(const float * __restrict__ x, const float * __restrict__ w,
                              const float * __restrict__ b, float * __restrict__ y, int n, float eps) {
@@ -285,7 +302,9 @@ __global__ void k_scale(float * __restrict__ y, int n, float s) {
 // Depthwise causal conv (kernel K <= 4) over the concatenated q|k|v channels, then SiLU,
 // for B consecutive tokens. state: [C][K-1] previous inputs, oldest first. w: [C][K].
 __global__ void k_gdp_conv(float * __restrict__ state, const float * __restrict__ w,
-                           const float * __restrict__ in, float * __restrict__ out, int C, int K, int B) {
+                           const float * __restrict__ in, float * __restrict__ out, int C, int K, int B,
+                           float * __restrict__ mid) {
+    // mid != nullptr: also store the state after the first token there (speculative decoding)
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float * sp = state + (size_t) c * (K - 1);
@@ -299,6 +318,7 @@ __global__ void k_gdp_conv(float * __restrict__ state, const float * __restrict_
         for (int k = 0; k < K - 2; ++k) s[k] = s[k + 1];
         s[K - 2] = x;
         out[(size_t) t * C + c] = silu(acc);
+        if (mid && t == 0) for (int k = 0; k < K - 1; ++k) mid[(size_t) c * (K - 1) + k] = s[k];
     }
     for (int k = 0; k < K - 1; ++k) sp[k] = s[k];
 }
@@ -316,7 +336,9 @@ __global__ void k_gdp_step(float * __restrict__ state, const float * __restrict_
                            const float * __restrict__ alpha, const float * __restrict__ beta_raw,
                            const float * __restrict__ dt_b, const float * __restrict__ a,
                            const float * __restrict__ gate, const float * __restrict__ norm_w,
-                           float * __restrict__ out, int H, int D, int V, int R, float rms_eps, int B) {
+                           float * __restrict__ out, int H, int D, int V, int R, float rms_eps, int B,
+                           float * __restrict__ mid) {
+    // mid != nullptr: also store the state after the first token there (speculative decoding)
     enum { L = 16, W = 8 };        // lanes per row, columns per lane (D = L * W = 128)
     __shared__ float sh[32];
     __shared__ float kq[128];      // current normalized k (or q)
@@ -363,6 +385,10 @@ __global__ void k_gdp_step(float * __restrict__ state, const float * __restrict_
         const float tot = block_sum(os, sh);
         if (threadIdx.x < V)
             out[(size_t) tok * H * V + h * V + threadIdx.x] = ob[threadIdx.x] * rsqrtf(tot / V + rms_eps) * norm_w[h * V + threadIdx.x];
+        if (mid && tok == 0) {
+            float * mp = mid + ((size_t) h * V + row) * D + c0;
+            for (int i = 0; i < W; ++i) mp[i] = m[i];
+        }
         __syncthreads();
     }
     for (int i = 0; i < W; ++i) Mp[i] = m[i];
