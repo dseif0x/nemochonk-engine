@@ -146,6 +146,7 @@ struct Engine::Impl : Scratch {
     std::vector<int32_t> xc_owner;             // slot -> layer*n_expert+expert
     std::vector<float> xc_count;               // decayed use counts, [layer][expert]
     int xc_fill_budget = 0, xc_swap_budget = 0;
+    uint64_t aged_tokens = 0;                  // tokens outside the wide prefill: they age the use counts
     // MTP head / speculative decoding
     bool has_mtp = false;
     float * hbuf = nullptr;                    // trunk output states: row r = position hb_first + r
@@ -1223,7 +1224,9 @@ struct Engine::Impl : Scratch {
         int ord[512], n_ord = 0, off[512];
         for (int e = 0; e < n_expert; ++e) {
             on_cpu[e] = cnt[e] > 0 && cnt[e] <= t_cpu_max && !(xc_slots && xc_slot_of[il * n_expert + e] >= 0);
-            if (cnt[e] && !xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e];
+            // use counts steer the cache for generation: a prompt counts like a few generated tokens,
+            // however long it is (and does not age the counts, see forward_wide)
+            if (cnt[e] && !xc_count.empty()) xc_count[il * n_expert + e] += 16.0f * (float) cnt[e] / (float) B;
             off[e] = -1;
         }
         for (int pass = 0; pass < 2; ++pass)
@@ -1596,9 +1599,7 @@ struct Engine::Impl : Scratch {
             mtp_catch_up();                                   // here, while the wide set is active
         }
         if (!logits_last && !logits_all) CU(cudaDeviceSynchronize());
-        const uint64_t before = tm.tokens;
         tm.tokens += N;
-        if ((before >> 11) != (tm.tokens >> 11)) for (float & c : xc_count) c *= 0.5f;   // age the use counts
         tm.dense_ms += (now_ms() - t_start) - (tm.expert_ms - e0);
     }
     void forward(const int32_t * tokens, int B, float * logits_last, float * logits_all) {
@@ -1682,9 +1683,10 @@ struct Engine::Impl : Scratch {
         hist.resize(n_pos);
         hist.insert(hist.end(), tokens, tokens + B);
         n_pos += B;
-        const uint64_t before = tm.tokens;
         tm.tokens += B;
-        if ((before >> 11) != (tm.tokens >> 11)) for (float & c : xc_count) c *= 0.5f;   // age the use counts
+        const uint64_t before = aged_tokens;
+        aged_tokens += B;
+        if ((before >> 11) != (aged_tokens >> 11)) for (float & c : xc_count) c *= 0.5f;   // age the use counts
         tm.dense_ms += (now_ms() - t_start) - (tm.expert_ms - e0);
     }
 
