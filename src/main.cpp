@@ -96,7 +96,7 @@ int main(int argc, char ** argv) {
             eng.debug_jump(atoi(fp));
             const int k = (int) std::min<size_t>(tokens.size(), getenv("NC_FAKE_N") ? atoi(getenv("NC_FAKE_N")) : 1024);
             const double a0 = now_ms();
-            eng.decode(tokens.data(), k, logits.data(), nullptr);
+            if (k > 0) eng.decode(tokens.data(), k, logits.data(), nullptr);
             fprintf(stderr, "at position %d: %d tokens in %.2f s, %.1f tok/s\n", atoi(fp), k, (now_ms() - a0) / 1000, k * 1000.0 / (now_ms() - a0));
         }
 

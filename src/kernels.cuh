@@ -531,47 +531,57 @@ __global__ void k_q8_store(const float * __restrict__ src, int8_t * __restrict__
 // One block per (chunk of IDX_CHUNK positions, query): the query (heads x dim) sits in shared
 // memory, every thread walks its positions with the key in registers.
 #define IDX_CHUNK 1024
+#define IDX_H 4
+#define IDX_D 128
 __global__ void k_indexer_scores(KVStore keys, const float * __restrict__ q,
-                                 const float * __restrict__ w, float * __restrict__ score, int ss,
-                                 int pos0, int dim, int heads) {
-    __shared__ float sq[8 * 128];
-    __shared__ float sw[8];
+                                 const float * __restrict__ w, float * __restrict__ score, int ss, int pos0) {
+    __shared__ float sq[IDX_H * IDX_D];
+    __shared__ float sw[IDX_H];
     const int t = blockIdx.y;
     const int n = pos0 + t + 1;                           // positions this query sees
     const int base = blockIdx.x * IDX_CHUNK;
     if (base >= n) return;
-    for (int i = threadIdx.x; i < heads * dim; i += blockDim.x) sq[i] = q[(size_t) t * heads * dim + i];
-    if (threadIdx.x < heads) sw[threadIdx.x] = w[t * heads + threadIdx.x];
+    for (int i = threadIdx.x; i < IDX_H * IDX_D; i += blockDim.x) sq[i] = q[(size_t) t * IDX_H * IDX_D + i];
+    if (threadIdx.x < IDX_H) sw[threadIdx.x] = w[t * IDX_H + threadIdx.x];
     __syncthreads();
     const int end = min(base + IDX_CHUNK, n);
     for (int p = base + threadIdx.x; p < end; p += blockDim.x) {
-        float d[8];
-        for (int h = 0; h < heads; ++h) d[h] = 0.0f;
+        float d[IDX_H];
+        #pragma unroll
+        for (int h = 0; h < IDX_H; ++h) d[h] = 0.0f;
         if (keys.q) {
-            const uint32_t * kp = (const uint32_t *) (keys.q + (size_t) p * dim);
-            for (int b = 0; b < (dim >> 5); ++b) {
-                float part[8];
-                for (int h = 0; h < heads; ++h) part[h] = 0.0f;
+            const uint32_t * kp = (const uint32_t *) (keys.q + (size_t) p * IDX_D);
+            #pragma unroll
+            for (int b = 0; b < IDX_D / 32; ++b) {
+                float part[IDX_H];
+                #pragma unroll
+                for (int h = 0; h < IDX_H; ++h) part[h] = 0.0f;
+                #pragma unroll
                 for (int u = 0; u < 8; ++u) {
                     const uint32_t word = kp[b * 8 + u];
+                    #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         const float kv = (float) (int8_t) (word >> (8 * c));
                         const int i = b * 32 + u * 4 + c;
-                        for (int h = 0; h < heads; ++h) part[h] += sq[h * dim + i] * kv;
+                        #pragma unroll
+                        for (int h = 0; h < IDX_H; ++h) part[h] += sq[h * IDX_D + i] * kv;
                     }
                 }
-                const float sc = kv_scale(keys, p, dim, b);
-                for (int h = 0; h < heads; ++h) d[h] += part[h] * sc;
+                const float sc = kv_scale(keys, p, IDX_D, b);
+                #pragma unroll
+                for (int h = 0; h < IDX_H; ++h) d[h] += part[h] * sc;
             }
         } else {
-            const float * kp = keys.f + (size_t) p * dim;
-            for (int i = 0; i < dim; ++i) {
+            const float * kp = keys.f + (size_t) p * IDX_D;
+            for (int i = 0; i < IDX_D; ++i) {
                 const float kv = kp[i];
-                for (int h = 0; h < heads; ++h) d[h] += sq[h * dim + i] * kv;
+                #pragma unroll
+                for (int h = 0; h < IDX_H; ++h) d[h] += sq[h * IDX_D + i] * kv;
             }
         }
         float s = 0.0f;
-        for (int h = 0; h < heads; ++h) s += fmaxf(d[h], 0.0f) * sw[h];
+        #pragma unroll
+        for (int h = 0; h < IDX_H; ++h) s += fmaxf(d[h], 0.0f) * sw[h];
         score[(size_t) t * ss + p] = s;
     }
 }
@@ -752,7 +762,7 @@ __global__ void k_attn_softmax(const int * __restrict__ m, bool sel, int pos0, f
 // out[t][h] = sum_j prob[t][h][j] * V[p_j]. One block per (query, slice of the positions),
 // one thread per value dimension with all heads in registers; the slices add up atomically,
 // so `out` must be zero before.
-#define ATT_SLICE 512
+#define ATT_SLICE 128
 __global__ void k_attn_out(KVStore V, const int * __restrict__ idx,
                            const int * __restrict__ m, int k, int pos0,
                            const float * __restrict__ prob, int m_max, float * __restrict__ out) {

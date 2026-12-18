@@ -168,6 +168,7 @@ struct Engine::Impl : Scratch {
     // NC_PROFILE=1: synchronize after every stage and attribute the time
     bool profile = getenv("NC_PROFILE") != nullptr;
     double prof_t = 0;
+    uint64_t prof_tok0 = 0;
     std::vector<std::pair<std::string, double>> prof_acc;
     void prof(const char * name) {
         if (!profile) return;
@@ -197,7 +198,7 @@ struct Engine::Impl : Scratch {
         if (up_bytes && getenv("NC_PROFILE"))
             fprintf(stderr, "uploader: %.1f GB, RAM copy %.2f s (%.1f GB/s), to GPU %.2f s (%.1f GB/s), waited for the GPU %.2f s; GPU waited for uploads %.2f s\n",
                     up_bytes / 1e9, up_copy / 1e3, up_bytes / 1e6 / up_copy, up_h2d / 1e3, up_bytes / 1e6 / up_h2d, up_wait / 1e3, up_main_wait / 1e3);
-        for (auto & p : prof_acc) fprintf(stderr, "  %-14s %7.3f ms/token\n", p.first.c_str(), p.second / std::max<uint64_t>(1, tm.tokens));
+        for (auto & p : prof_acc) fprintf(stderr, "  %-14s %7.3f ms/token\n", p.first.c_str(), p.second / std::max<uint64_t>(1, tm.tokens - prof_tok0));
         if (!getenv("NC_EXPERT_STATS") || xc_count.empty()) return;
         std::vector<float> u(xc_count);
         std::sort(u.begin(), u.end(), std::greater<float>());
@@ -278,7 +279,7 @@ struct Engine::Impl : Scratch {
         rms_eps = (float) gg.f(a + "attention.layer_norm_rms_epsilon");
         ln_eps = (float) gg.f(a + "attention.layer_norm_epsilon");
         w_scale = (float) gg.f(a + "expert_weights_scale");
-        if (S != 3 || gD != 128 || gV != 64 || head_dim != 256 || n_head != 16)
+        if (S != 3 || gD != 128 || gV != 64 || head_dim != ATT_D || n_head != ATT_H || idx_heads != IDX_H || idx_dim != IDX_D)
             throw std::runtime_error("unexpected model configuration");
 
         const auto kv_heads = gg.arr_i(a + "attention.head_count_kv");
@@ -709,7 +710,7 @@ struct Engine::Impl : Scratch {
                     }
                 } else
                 k_indexer_scores<<<dim3((p0 + Bc + IDX_CHUNK - 1) / IDX_CHUNK, Bc), 256>>>(
-                    cik, qc, wc, iscore, opt.n_ctx, p0, idx_dim, idx_heads);
+                    cik, qc, wc, iscore, opt.n_ctx, p0);
                 prof("attn indexer");
                 k_topk_select<<<Bc, 1024>>>(iscore, opt.n_ctx, p0, top_k, att_idx, att_m);
                 prof("attn top-k");
@@ -1318,6 +1319,7 @@ struct Engine::Impl : Scratch {
         if (d <= 0 || pos + 8 > opt.n_ctx) return;
         n_pos += d; mtp_pos += d; if (hb_first >= 0) hb_first += d;
         hist.resize(n_pos, 0);
+        if (getenv("NC_PROF_RESET")) { prof_acc.clear(); prof_tok0 = tm.tokens; }
     }
 
     void reject() {

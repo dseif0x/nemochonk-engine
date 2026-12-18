@@ -34,9 +34,10 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 |---|---|---|
 | Generation, short context | 50 tok/s with speculation, 43 without (44 and 41 in fresh chats through the server) | 20.5 tok/s |
 | Generation at 29K context | 34 tok/s | 1.3 tok/s at 26K |
-| Prefill, 4,096-token prompt | 900 tok/s | 294 tok/s |
+| Prefill, 4,096-token prompt | 1,250 tok/s | 294 tok/s |
 | Prefill, 29K-token prompt | 770 tok/s | |
-| Prefill of 4,096 tokens at position 250,000 | 660 tok/s | |
+| Prefill of 4,096 tokens at position 250,000 | 840 tok/s | |
+| Generation at position 250,000 (no speculation) | 33 tok/s | |
 | VRAM | 11.5 GB (4.3 dense, 6.6 expert cache) | 11.4 GB |
 
 Prefill runs up to 4,096 tokens as one batch (`--batch`). At that size nearly
