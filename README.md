@@ -30,8 +30,8 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, short context | 43 tok/s | 20.5 tok/s |
-| Generation at 29K context | 34 tok/s (before batching work) | 1.3 tok/s at 26K |
+| Generation, short context | 43 tok/s (36 to 40 in fresh chats through the server) | 20.5 tok/s |
+| Generation at 29K context | 34 tok/s | 1.3 tok/s at 26K |
 | Prefill (batch 32) | 150 tok/s | 294 tok/s |
 | VRAM | 11.5 GB (4.3 dense, 6.6 expert cache) | 11.4 GB |
 
@@ -138,8 +138,11 @@ activations to BF16 in dense products and quantizes them to 8 bits (Q8_0) before
 MXFP4 products, about 0.5 % error per expert matmul. This engine keeps
 activations in fp32.
 
-Not yet checked against the reference: the sparse attention path beyond 2,048
-tokens (it runs and generates sensibly at 29K, but has no reference comparison).
+Beyond 2,048 tokens the attention layers switch to the sparse path (top-k by
+indexer score, selected on the GPU). Checked on positions 2,300 to 2,399 of a
+2,400-token prompt, at batch 1 and 32: with BF16 weights the logits have cosine
+0.9995 to the reference and the same argmax at 98 of 100 positions; with FP8,
+0.9964 and 96 of 100.
 
 ## License
 
