@@ -9,8 +9,8 @@ model. It reads the llama.cpp GGUF (`MXFP4_MOE`: MXFP4 experts, BF16 dense).
 ## Status
 
 Usable: `nc-server` speaks the OpenAI chat API (streaming, reasoning, tool calls)
-and generates about twice as fast as llama.cpp on the same machine, far more at
-long context.
+and generates about three times as fast as llama.cpp on the same machine, far
+more at long context; it reads prompts five to seven times as fast.
 
 | | |
 |---|---|
@@ -32,15 +32,14 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, short context | 50 tok/s with speculation, 43 without (44 and 41 in fresh chats through the server) | 20.5 tok/s |
-| Generation at 29K context | 34 tok/s | 1.3 tok/s at 26K |
+| Generation, short context | 62 tok/s with speculation, 59 without | 20.5 tok/s |
+| Generation with `--ctx 262144`, after a 16K prompt | 57 tok/s with speculation, 51 without | 1.3 tok/s at 26K |
 | Prefill, 4,096-token prompt | 1,400 tok/s | 294 tok/s |
-| Prefill, 16K-token prompt | 2,170 tok/s | |
+| Prefill, 16K-token prompt | 2,070 tok/s | |
 | Prefill, 29K-token prompt | 1,500 tok/s | |
 | Prefill of 16K tokens at position 230,000 | 1,300 tok/s | |
 | 239K-token prompt through the server (`--ctx 262144`), then find one sentence in it | 175 s (1,370 tok/s), found | |
-| Generation at position 250,000 (no speculation) | 33 tok/s | |
-| VRAM | 11.5 GB (4.3 dense, 6.6 expert cache) | 11.4 GB |
+| VRAM | 11.6 GB (4.3 dense, 4.4 to 6.1 expert cache) | 11.4 GB |
 
 Prefill takes up to 16,384 tokens at a time (`--wide`). They walk the layers as
 sub-batches of 4,096 (`--batch`), one behind the other, each with its own
@@ -78,11 +77,26 @@ How the speed came about, each step measured on a 1,600-token text:
 | FP8 dense: half the bandwidth, room for 2,100 experts (73 % of calls) | 40.6 tok/s |
 | batched engine, CPU misses split over the cores | 43.5 tok/s |
 | speculative decoding with the MTP head (67 % of guesses accepted) | 50.2 tok/s |
+| dense products at 95 % of the card's memory bandwidth (2 rows per warp), a layer's projections as one matrix | 46.6 tok/s without speculation (was 42.8) |
+| CPU experts run while the GPU does the layer's mixer | 55.9, 60.1 with speculation |
+| prefill scratch memory holds experts while generating | 58.8, 62.2 with speculation |
+
+Where the time of a token goes, and what bounds it: every token reads all dense
+weights once, 4.3 GB as FP8. This card reads cold memory at 470 GB/s (measured),
+so that is 9.2 ms. Its 280 expert calls read another 0.94 GB: 1.4 ms for the
+70 % that sit in VRAM, and 280 MB from RAM for the rest, which the CPU does at
+about 50 GB/s (5.6 ms). A layer's experts take their input from before the
+layer's mixer, so the CPU works on them while the GPU reads the mixer's weights;
+what does not fit under that overlap is waiting time. Without speculation the
+ceiling of this card is 1 / (9.2 + 1.4 ms) = 94 tok/s, reached only if no time
+at all were lost between 500 kernel launches and to the CPU; the engine is at
+59. Speculation shares the dense read between two tokens but not the experts,
+and a wrong guess wastes them: it adds 5 to 10 %.
 
 Speculative decoding: the model ships a small extra layer (MTP, `blk.40`) that
 predicts the token after next from the trunk's last state. The engine lets it
 guess one token ahead and then runs the real token and the guess through the
-trunk as one batch of two, which costs about 1.3 times a single token. If the
+trunk as one batch of two, which costs about 1.6 times a single token. If the
 trunk picks the same token as the guess (60 to 75 % of the time), two tokens are
 done. If not, the recurrent layers fall back to the state they saved after the
 first token, so a wrong guess never changes the output: with temperature 0 the
@@ -189,9 +203,11 @@ logits, the residual streams per layer and the MoE intermediates; `tools/compare
 - Same experts in the same order; argmax equal at 19 of 20 positions, the one
   difference is a near tie; logit cosine 0.997 to 1.0.
 - Batch sizes 1, 8, 32 and 256 (pipelined) agree to 1e-6 on 601 positions.
-- Speculative decoding: 200 greedy tokens are identical with and without it. The
-  MTP layer itself has not been compared with llama.cpp; a wrong MTP layer could
-  only lower the acceptance rate, not change the output.
+- Speculative decoding: a wrong guess is undone exactly. Greedy output with and
+  without it is the same until a near tie between two tokens (it differs by which
+  experts ran on the CPU and which on the GPU, 1e-6 apart); in 200 tokens that
+  happens about once. The MTP layer itself has not been compared with llama.cpp; a
+  wrong MTP layer could only lower the acceptance rate, not change the output.
 - KV cache: keys, values and indexer keys are stored as 8-bit blocks of 32 with an
   fp16 scale each (the layout llama.cpp calls q8_0), 5 KB per token instead of
   20 KB. Against the fp32 cache (`--kv-f32`) on 4,096 tokens: same top token at
