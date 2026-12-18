@@ -18,7 +18,7 @@ long context.
 | Native MXFP4 experts on the CPU (AVX-512, no dequantized copy) | done |
 | Native MXFP4 experts on the GPU + hot-expert VRAM cache | done |
 | FP8 E4M3 dense weights (the format the model was trained for) | done |
-| Batched prefill, GPU top-k for the sparse attention | done |
+| Batched prefill (pipelined halves, experts grouped per batch), GPU top-k for the sparse attention | done |
 | Tokenizer (tekken BPE), token-for-token equal to llama.cpp | done |
 | Chat template, rendered to token ids in C++ | done |
 | OpenAI-compatible server with prompt reuse across turns | done |
@@ -32,11 +32,13 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 |---|---|---|
 | Generation, short context | 43 tok/s (36 to 40 in fresh chats through the server) | 20.5 tok/s |
 | Generation at 29K context | 34 tok/s | 1.3 tok/s at 26K |
-| Prefill (batch 32) | 150 tok/s | 294 tok/s |
+| Prefill (batch 256) | 245 tok/s (262 at batch 512) | 294 tok/s |
 | VRAM | 11.5 GB (4.3 dense, 6.6 expert cache) | 11.4 GB |
 
-Prefill is the weak spot: expert calls that miss the VRAM cache run on the CPU at
-memory bandwidth.
+Prefill: the batch is split in two halves that run one behind the other, so the
+CPU computes one half's uncached experts while the GPU runs the other half's
+mixers. Within a half, every expert's weights are read once for all its tokens.
+What is left is memory bandwidth: a batch touches most of the 50 GB of experts.
 
 How the speed came about, each step measured on a 1,600-token text:
 
@@ -110,7 +112,7 @@ Token ids in, token ids out, for benchmarks and checks:
 ./build/nc-run -m model.gguf --tokens 1,2599,9056 --gen 32
 ```
 
-Options: `--tokens-file f`, `--batch N` (prefill batch, default 32), `--ctx N`,
+Options: `--tokens-file f`, `--batch N` (prefill batch, default 256), `--ctx N`,
 `--threads N` (physical cores), `--expert-cache-mb N` (0 turns the VRAM cache off),
 `--hot-file f`, `--bf16`, `--bf16-head`, `--dump-logits f`, `--dump-layers f`.
 `NC_PROFILE=1` prints the time per stage, `NC_PREFAULT=1` faults the model in at start.
@@ -127,7 +129,7 @@ logits, the residual streams per layer and the MoE intermediates; `tools/compare
   MXFP4 kernel matches the CPU path to 5e-7.
 - Same experts in the same order; argmax equal at 19 of 20 positions, the one
   difference is a near tie; logit cosine 0.997 to 1.0.
-- Batch sizes 1, 8 and 32 agree to 1e-6 on 601 positions.
+- Batch sizes 1, 8, 32 and 256 (pipelined) agree to 1e-6 on 601 positions.
 - Tokenizer: identical ids to `llama-tokenize` on 150,000 tokens of prose, code
   and an edge-case file (numbers, mixed case, scripts, emoji, whitespace runs).
 - Chat template: `tools/template_check.py` renders requests with the original

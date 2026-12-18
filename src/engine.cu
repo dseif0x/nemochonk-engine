@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <numeric>
 #include <stdexcept>
 
@@ -63,7 +65,35 @@ struct Layer {
 
 } // namespace
 
-struct Engine::Impl {
+// Everything that belongs to one batch in flight. The engine has one set, or two when
+// prefill is pipelined: the halves of a batch alternate between GPU and CPU.
+struct Miss { int e, t; float w; };       // (expert or cache slot, token, routing weight)
+struct CpuGroup { int first, n; };
+struct Scratch {
+    // device, [B][dim]
+    float *streams, *cur, *routed, *upd, *big, *mixed, *gate, *alpha, *beta, *gout;
+    float *aq, *akv, *att_logits, *att_out, *iq, *iqn, *iw, *iscore;
+    int *att_idx, *att_m;
+    float *moe_logits, *lat_out, *lat_n, *sh_h, *sh_o, *emb_d;
+    // (expert, token) pairs of one MoE layer that run on the GPU
+    int * h_ctl = nullptr;                     // pinned: slots[P] | xtok[P] | tokpair[P] | gpair[P] | wgt[P] (float)
+    int * d_ctl = nullptr;
+    float *exp_h, *exp_o, *d_miss;
+    // pinned host
+    float *h_moe, *h_lat, *h_emb;
+    std::vector<float> miss_h, miss_o;
+    std::vector<Miss> miss, hits;              // hits: e = cache slot
+    std::vector<CpuGroup> cpu_groups;
+    std::vector<int> tok_fill;
+    std::vector<int> used_keys;
+    // the batch
+    int nB = 0;                                // tokens
+    int pos0 = 0;                              // position of the first token
+    std::future<double> cpu_job;               // CPU experts of the current MoE layer
+    int cpu_layer = -1;
+};
+
+struct Engine::Impl : Scratch {
     EngineOptions opt;
     Gguf gg;
     ThreadPool pool;
@@ -80,13 +110,10 @@ struct Engine::Impl {
     float *output_norm = nullptr, *hc_head_read = nullptr;
     const uint16_t * tok_embd = nullptr;   // host (mmap), bf16
 
-    // device scratch, [B][dim]
-    int Bmax = 1;
+    int Bmax = 1;                 // tokens per forward call
+    int Bset = 1;                 // tokens per scratch set (half of Bmax when prefill is pipelined)
     static constexpr int head_B = 8;
-    float *streams, *cur, *routed, *upd, *big, *mixed, *gate, *alpha, *beta, *gout;
-    float *aq, *akv, *att_logits, *att_out, *iq, *iqn, *iw, *iscore;
-    int *att_idx, *att_m;
-    float *moe_logits, *lat_out, *lat_n, *sh_h, *sh_o, *logits_d, *emb_d;
+    float * logits_d = nullptr;
     // GPU expert cache (hot experts, native MXFP4)
     uint8_t * xc_pool = nullptr;
     uint8_t * xc_stage = nullptr;              // pinned, one slot
@@ -96,20 +123,11 @@ struct Engine::Impl {
     std::vector<int32_t> xc_owner;             // slot -> layer*n_expert+expert
     std::vector<float> xc_count;               // decayed use counts, [layer][expert]
     int xc_fill_budget = 0, xc_swap_budget = 0;
-    // (expert, token) pairs of one MoE layer that run on the GPU
-    int P = 0;                                 // max pairs = Bmax * n_used
-    int * h_ctl = nullptr;                     // pinned: slots[P] | xtok[P] | tokpair[P] | gpair[P] | wgt[P] (float)
-    int * d_ctl = nullptr;
-    float *exp_h, *exp_o, *d_miss;
-    // pinned host
-    float *h_moe, *h_lat, *h_emb;
-    std::vector<float> miss_h, miss_o;
-    struct Miss { int e, t; float w; };
-    std::vector<Miss> miss, hits;            // hits: e = cache slot
-    struct CpuGroup { int first, n; };
-    std::vector<CpuGroup> cpu_groups;
-    std::vector<int> tok_fill;
-    std::vector<int> used_keys;
+    int P = 0;                                 // max GPU pairs per set = Bset * n_used
+    Scratch other;                             // the second set (pipelined prefill)
+    bool has_other = false;
+    int active = 0;                            // which half's set is in the base class
+    int pending = -1;                          // half whose CPU experts are running
 
     int n_pos = 0;
     int ref_round = getenv("NC_REF_ROUND") ? atoi(getenv("NC_REF_ROUND")) : 0;   // emulate ggml-cpu bf16 activation rounding
@@ -304,44 +322,52 @@ struct Engine::Impl {
         tok_embd = (const uint16_t *) te.data;
 
         Bmax = std::max(1, opt.n_batch);
-        const size_t B = Bmax;
-        const size_t wide = std::max(gC, 12288);
-        streams = dalloc<float>(B * E * S);
-        cur = dalloc<float>(B * E); routed = dalloc<float>(B * E); upd = dalloc<float>(B * E);
-        big = dalloc<float>(B * wide);
-        mixed = dalloc<float>(B * gC);
-        gate = dalloc<float>(B * gH * gV); alpha = dalloc<float>(B * gH); beta = dalloc<float>(B * gH * gR);
-        gout = dalloc<float>(B * gH * gV);
-        aq = dalloc<float>(B * n_head * head_dim); akv = dalloc<float>(B * head_dim);
-        att_logits = dalloc<float>(B * n_head * std::min(opt.n_ctx, std::max(top_k, 1)));
-        att_out = dalloc<float>(B * n_head * head_dim);
-        iq = dalloc<float>(B * idx_heads * idx_dim); iqn = dalloc<float>(B * E); iw = dalloc<float>(B * idx_heads);
-        iscore = dalloc<float>(B * opt.n_ctx);
-        att_idx = dalloc<int>(B * top_k); att_m = dalloc<int>(B);
-        moe_logits = dalloc<float>(B * (n_expert + n_lat));
-        lat_out = dalloc<float>(B * n_lat); lat_n = dalloc<float>(B * n_lat); d_miss = dalloc<float>(B * n_lat);
-        sh_h = dalloc<float>(B * 4096); sh_o = dalloc<float>(B * E);
-        logits_d = dalloc<float>((size_t) head_B * V); emb_d = dalloc<float>(B * E);
-        h_moe = pinned<float>(B * (n_expert + n_lat)); h_lat = pinned<float>(B * n_lat);
-        h_emb = pinned<float>(B * E);
-        P = Bmax * n_used;
-        h_ctl = pinned<int>(5 * (size_t) P); d_ctl = dalloc<int>(5 * (size_t) P);
+        has_other = Bmax >= 32;
+        Bset = has_other ? (Bmax + 1) / 2 : Bmax;
+        P = Bset * n_used;
+        for (const Layer & l : layers) {
+            if (!l.n_ff_exp) continue;
+            if (xc_nff && xc_nff != l.n_ff_exp) throw std::runtime_error("expert sizes differ between layers");
+            xc_nff = l.n_ff_exp;
+        }
+        alloc_scratch(*this);
+        if (has_other) alloc_scratch(other);
+        logits_d = dalloc<float>((size_t) head_B * V);
         CU(cudaDeviceSynchronize());
         fprintf(stderr, "nemochonk: %d layers, %.2f GiB on the GPU, loaded in %.1f s\n",
                 n_layer, dev_bytes / 1073741824.0, (now_ms() - t0) / 1000.0);
         init_expert_cache();
     }
 
+    void alloc_scratch(Scratch & s) {
+        const size_t B = Bset;
+        const size_t wide = std::max(gC, 12288);
+        s.streams = dalloc<float>(B * E * S);
+        s.cur = dalloc<float>(B * E); s.routed = dalloc<float>(B * E); s.upd = dalloc<float>(B * E);
+        s.big = dalloc<float>(B * wide);
+        s.mixed = dalloc<float>(B * gC);
+        s.gate = dalloc<float>(B * gH * gV); s.alpha = dalloc<float>(B * gH); s.beta = dalloc<float>(B * gH * gR);
+        s.gout = dalloc<float>(B * gH * gV);
+        s.aq = dalloc<float>(B * n_head * head_dim); s.akv = dalloc<float>(B * head_dim);
+        s.att_logits = dalloc<float>(B * n_head * std::min(opt.n_ctx, std::max(top_k, 1)));
+        s.att_out = dalloc<float>(B * n_head * head_dim);
+        s.iq = dalloc<float>(B * idx_heads * idx_dim); s.iqn = dalloc<float>(B * E); s.iw = dalloc<float>(B * idx_heads);
+        s.iscore = dalloc<float>(B * opt.n_ctx);
+        s.att_idx = dalloc<int>(B * top_k); s.att_m = dalloc<int>(B);
+        s.moe_logits = dalloc<float>(B * (n_expert + n_lat));
+        s.lat_out = dalloc<float>(B * n_lat); s.lat_n = dalloc<float>(B * n_lat); s.d_miss = dalloc<float>(B * n_lat);
+        s.sh_h = dalloc<float>(B * 4096); s.sh_o = dalloc<float>(B * E);
+        s.emb_d = dalloc<float>(B * E);
+        s.h_moe = pinned<float>(B * (n_expert + n_lat)); s.h_lat = pinned<float>(B * n_lat);
+        s.h_emb = pinned<float>(B * E);
+        s.h_ctl = pinned<int>(5 * (size_t) P); s.d_ctl = dalloc<int>(5 * (size_t) P);
+        s.exp_h = dalloc<float>((size_t) P * xc_nff); s.exp_o = dalloc<float>((size_t) P * n_lat);
+    }
+
     // ---- GPU expert cache
     void init_expert_cache() {
-        for (const Layer & l : layers) {
-            if (!l.n_ff_exp) continue;
-            if (xc_nff && xc_nff != l.n_ff_exp) throw std::runtime_error("expert sizes differ between layers");
-            xc_nff = l.n_ff_exp;
-        }
         xc_slot_of.assign(layers.size() * (size_t) n_expert, -1);
         xc_count.assign(layers.size() * (size_t) n_expert, 0.0f);
-        exp_h = dalloc<float>((size_t) P * xc_nff); exp_o = dalloc<float>((size_t) P * n_lat);
         xc_down_off = (size_t) xc_nff * (n_lat / 32) * 17;
         xc_slot_bytes = xc_down_off + (size_t) n_lat * (xc_nff / 32) * 17;
         size_t free_b = 0, total_b = 0;
@@ -491,7 +517,6 @@ struct Engine::Impl {
     }
 
     void attention(Layer & l, int B) {
-        const int pos0 = n_pos;
         const int n_max = pos0 + B;
         const int qd = n_head * head_dim;
         mm(l.wq, cur, E, aq, qd, B);
@@ -527,7 +552,12 @@ struct Engine::Impl {
         mm(l.ffn_down, big, l.n_ff, upd, E, B);
     }
 
-    void moe(Layer & l, int B) {
+    // A MoE layer in three steps, so that the CPU step of one half of a batch can run
+    // while the GPU works on the other half:
+    //   moe_front: dense parts, routing, GPU experts launched; returns the CPU job
+    //   (the job): experts that are not in VRAM, on the thread pool
+    //   moe_back:  combine, norm, latent_up
+    std::function<double()> moe_front(Layer & l, int B) {
         const int il = (int) (&l - layers.data());
         const int nff = l.n_ff_exp;
         const int ms = n_expert + n_lat;            // row of moe_logits: router logits | latent
@@ -539,7 +569,6 @@ struct Engine::Impl {
         mm(l.down_shexp, sh_h, nff, sh_o, E, B);
         prof("moe dense");
         CU(cudaMemcpy(h_moe, moe_logits, (size_t) B * ms * sizeof(float), cudaMemcpyDeviceToHost));
-        const double t1 = now_ms();
 
         // routing on the host: sigmoid scores, the bias only steers the selection.
         // Hot experts run on the GPU from the cache, the rest on the CPU from the page cache.
@@ -603,7 +632,7 @@ struct Engine::Impl {
         }
         prof("moe route");
         CU(cudaMemcpy(d_ctl, h_ctl, (size_t) 5 * P * sizeof(int), cudaMemcpyHostToDevice));
-        const int * d_slots = d_ctl, * d_xtok = d_ctl + P, * d_tokpair = d_ctl + 2 * P, * d_gpair = d_ctl + 3 * P;
+        const int * d_slots = d_ctl, * d_xtok = d_ctl + P, * d_gpair = d_ctl + 3 * P;
         const float * d_wgt = (const float *) (d_ctl + 4 * P);
         for (int pass = 0; pass < 2 && n_hit; ++pass) {
             // pass 0: h = act(up x); pass 1: out = w * (down h)
@@ -624,58 +653,74 @@ struct Engine::Impl {
         }
         prof("moe gpu exp");
 
-        memset(h_lat, 0, (size_t) B * n_lat * sizeof(float));
+        tm.expert_calls += (uint64_t) B * n_used; tm.expert_hits += n_hit;
+        // CPU pairs, grouped by expert, up to 8 tokens per group. The job only touches
+        // what it captured: the sets are swapped while it runs.
         const int n_miss = (int) miss.size();
-        if (n_miss) {
-            // CPU pairs, grouped by expert, up to 8 tokens per group; rows split over the threads
-            std::sort(miss.begin(), miss.end(), [](const Miss & a, const Miss & b) { return a.e != b.e ? a.e < b.e : a.t < b.t; });
-            const size_t up_sz = (size_t) nff * (n_lat / 32) * 17;
-            const size_t dn_sz = (size_t) n_lat * (nff / 32) * 17;
-            miss_h.resize((size_t) n_miss * nff); miss_o.resize((size_t) n_miss * n_lat);
-            cpu_groups.clear();
-            for (int i = 0; i < n_miss;) {
-                int j = i;
-                while (j < n_miss && j - i < 8 && miss[j].e == miss[i].e) ++j;
-                cpu_groups.push_back({i, j - i});
-                i = j;
-            }
-            const int G = (int) cpu_groups.size();
-            const int C = std::clamp(2 * pool.size() / G, 1, 16);
-            pool.parallel_for(G * C, [&](int i) {
-                const auto & g = cpu_groups[i / C];
+        std::sort(miss.begin(), miss.end(), [](const Miss & a, const Miss & b) { return a.e != b.e ? a.e < b.e : a.t < b.t; });
+        miss_h.resize((size_t) n_miss * nff); miss_o.resize((size_t) n_miss * n_lat);
+        cpu_groups.clear();
+        for (int i = 0; i < n_miss;) {
+            int j = i;
+            while (j < n_miss && j - i < 8 && miss[j].e == miss[i].e) ++j;
+            cpu_groups.push_back({i, j - i});
+            i = j;
+        }
+        const Miss * mv = miss.data();
+        const CpuGroup * gv = cpu_groups.data();
+        const int G = (int) cpu_groups.size();
+        float * mh = miss_h.data(), * mo = miss_o.data();
+        const float * hm = h_moe;
+        float * hl = h_lat;
+        const uint8_t * up = l.up_exps, * dn = l.down_exps;
+        ThreadPool * tp = &pool;
+        const int nl = n_lat, ne = n_expert;
+        const float cl = clamp;
+        return [=]() -> double {
+            const double t0 = now_ms();
+            memset(hl, 0, (size_t) B * nl * sizeof(float));
+            if (n_miss == 0) return 0.0;
+            const size_t up_sz = (size_t) nff * (nl / 32) * 17;
+            const size_t dn_sz = (size_t) nl * (nff / 32) * 17;
+            const int C = std::clamp(2 * tp->size() / G, 1, 16);     // rows split over the threads
+            tp->parallel_for(G * C, [&](int i) {
+                const CpuGroup & g = gv[i / C];
                 const int c = i % C;
                 const int r0 = (int) ((int64_t) nff * c / C), r1 = (int) ((int64_t) nff * (c + 1) / C);
                 const float * xs_[8]; float * ys_[8];
                 for (int k = 0; k < g.n; ++k) {
-                    xs_[k] = h_moe + (size_t) miss[g.first + k].t * ms + n_expert;
-                    ys_[k] = miss_h.data() + (size_t) (g.first + k) * nff;
+                    xs_[k] = hm + (size_t) mv[g.first + k].t * ms + ne;
+                    ys_[k] = mh + (size_t) (g.first + k) * nff;
                 }
-                mxfp4_matvec_multi(l.up_exps + miss[g.first].e * up_sz, r0, r1, n_lat / 32, xs_, g.n, ys_);
-                for (int k = 0; k < g.n; ++k) relu_sqr_clamp(ys_[k] + r0, r1 - r0, clamp);
+                mxfp4_matvec_multi(up + mv[g.first].e * up_sz, r0, r1, nl / 32, xs_, g.n, ys_);
+                for (int k = 0; k < g.n; ++k) relu_sqr_clamp(ys_[k] + r0, r1 - r0, cl);
             });
-            pool.parallel_for(G * C, [&](int i) {
-                const auto & g = cpu_groups[i / C];
+            tp->parallel_for(G * C, [&](int i) {
+                const CpuGroup & g = gv[i / C];
                 const int c = i % C;
-                const int r0 = (int) ((int64_t) n_lat * c / C), r1 = (int) ((int64_t) n_lat * (c + 1) / C);
+                const int r0 = (int) ((int64_t) nl * c / C), r1 = (int) ((int64_t) nl * (c + 1) / C);
                 const float * xs_[8]; float * ys_[8];
                 for (int k = 0; k < g.n; ++k) {
-                    xs_[k] = miss_h.data() + (size_t) (g.first + k) * nff;
-                    ys_[k] = miss_o.data() + (size_t) (g.first + k) * n_lat;
+                    xs_[k] = mh + (size_t) (g.first + k) * nff;
+                    ys_[k] = mo + (size_t) (g.first + k) * nl;
                 }
-                mxfp4_matvec_multi(l.down_exps + miss[g.first].e * dn_sz, r0, r1, nff / 32, xs_, g.n, ys_);
+                mxfp4_matvec_multi(dn + mv[g.first].e * dn_sz, r0, r1, nff / 32, xs_, g.n, ys_);
             });
             for (int j = 0; j < n_miss; ++j) {
-                const float * o = miss_o.data() + (size_t) j * n_lat;
-                float * acc = h_lat + (size_t) miss[j].t * n_lat;
-                const float w = miss[j].w;
-                for (int i = 0; i < n_lat; ++i) acc[i] += w * o[i];
+                const float * o = mo + (size_t) j * nl;
+                float * acc = hl + (size_t) mv[j].t * nl;
+                const float w = mv[j].w;
+                for (int i = 0; i < nl; ++i) acc[i] += w * o[i];
             }
-        }
-        tm.expert_calls += (uint64_t) B * n_used; tm.expert_hits += n_hit;
-        tm.expert_ms += now_ms() - t1;
+            return now_ms() - t0;
+        };
+    }
+
+    void moe_back(Layer & l, int B, double cpu_ms) {
+        tm.expert_ms += cpu_ms;
         prof("moe cpu exp");
         CU(cudaMemcpy(d_miss, h_lat, (size_t) B * n_lat * sizeof(float), cudaMemcpyHostToDevice));
-        k_exp_combine<<<dim3(nb(n_lat), B), 256>>>(lat_out, d_miss, exp_o, d_tokpair, n_used, n_lat);
+        k_exp_combine<<<dim3(nb(n_lat), B), 256>>>(lat_out, d_miss, exp_o, d_ctl + 2 * P, n_used, n_lat);
         cache_maintain(used_keys);
 
         k_rms_norm<<<B, 256>>>(lat_out, l.routed_norm, lat_n, n_lat, rms_eps);
@@ -683,12 +728,9 @@ struct Engine::Impl {
         k_add<<<nb((size_t) B * E), 256>>>(upd, sh_o, B * E);
     }
 
-    // One forward pass over B consecutive tokens (B <= Bmax).
-    // logits_last: [V] for the last token; logits_all: [B][V]. Either may be null.
-    void forward(const int32_t * tokens, int B, float * logits_last, float * logits_all) {
-        if (n_pos + B > opt.n_ctx) throw std::runtime_error("context full");
-        const double t_start = now_ms();
-        const double e0 = tm.expert_ms;
+    // ---- one batch through the layers
+    void embed(const int32_t * tokens, int B, int position) {
+        nB = B; pos0 = position;
         for (int t = 0; t < B; ++t) {
             if (tokens[t] < 0 || tokens[t] >= V) throw std::runtime_error("token out of range");
             const uint16_t * row = tok_embd + (size_t) tokens[t] * E;
@@ -700,48 +742,126 @@ struct Engine::Impl {
         }
         CU(cudaMemcpy(emb_d, h_emb, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice));
         k_init_streams<<<nb((size_t) B * E), 256>>>(streams, emb_d, B * E, S);
-        if (dump) dumps.assign(n_layer, {});
-        if (profile) { cudaDeviceSynchronize(); prof_t = now_ms(); }
-        xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
+    }
 
-        for (int il = 0; il < n_layer; ++il) {
-            Layer & l = layers[il];
-            read(l.hc_attn_read, l.attn_norm, cur, B);
-            if (l.n_ff_exp) read(l.hc_moe_read, l.pre_exp_norm, routed, B);   // before the mixer writes
+    // mixer and, where the layer has one, the read for the FFN
+    void layer_mixer(Layer & l) {
+        const int B = nB;
+        read(l.hc_attn_read, l.attn_norm, cur, B);
+        if (l.n_ff_exp) read(l.hc_moe_read, l.pre_exp_norm, routed, B);   // before the mixer writes
+        prof("read/write");
+        if (l.recr) gdp(l, B); else attention(l, B);
+        prof(l.recr ? "gdp wo" : "attention");
+        write(l.hc_attn_mix, l.hc_attn_write, upd, B);
+        if (l.n_ff || l.n_ff_exp) {
+            read(l.hc_ffn_read, l.ffn_norm, cur, B);
             prof("read/write");
-            if (l.recr) gdp(l, B); else attention(l, B);
-            prof(l.recr ? "gdp wo" : "attention");
-            write(l.hc_attn_mix, l.hc_attn_write, upd, B);
-            if (l.n_ff || l.n_ff_exp) {
-                read(l.hc_ffn_read, l.ffn_norm, cur, B);
-                prof("read/write");
-                if (l.n_ff_exp) moe(l, B); else dense_ffn(l, B);
-                prof(l.n_ff_exp ? "moe tail" : "dense ffn");
-                write(l.hc_ffn_mix, l.hc_ffn_write, upd, B);
-            }
-            if (dump) {
-                dumps[il].resize((size_t) E * S);
-                CU(cudaMemcpy(dumps[il].data(), streams + (size_t) (B - 1) * E * S, (size_t) E * S * sizeof(float),
-                              cudaMemcpyDeviceToHost));
-            }
         }
+    }
+    void layer_dense_ffn(Layer & l) {
+        dense_ffn(l, nB);
+        prof("dense ffn");
+        write(l.hc_ffn_mix, l.hc_ffn_write, upd, nB);
+    }
+    void layer_moe_finish(Layer & l, double cpu_ms) {
+        moe_back(l, nB, cpu_ms);
+        prof("moe tail");
+        write(l.hc_ffn_mix, l.hc_ffn_write, upd, nB);
+    }
+
+    // the two sets of a pipelined batch
+    void use(int half) {
+        if (active != half) { std::swap(static_cast<Scratch &>(*this), other); active = half; }
+    }
+    // the CPU experts of `pending` are done: finish its layer
+    void finish_pending() {
+        if (pending < 0) return;
+        const int back = active;
+        use(pending);
+        const double ms = cpu_job.get();
+        layer_moe_finish(layers[cpu_layer], ms);
+        pending = -1;
+        use(back);
+    }
+
+    void head(int B, float * logits_last, float * logits_all, int all_off) {
         if (logits_all) {
             read(hc_head_read, output_norm, cur, B);
             for (int t = 0; t < B; t += head_B) {       // the head a few tokens at a time: [head_B][V] scratch
                 const int nb_ = std::min(head_B, B - t);
                 mm(out_head, cur + (size_t) t * E, E, logits_d, V, nb_);
-                CU(cudaMemcpy(logits_all + (size_t) t * V, logits_d, (size_t) nb_ * V * sizeof(float), cudaMemcpyDeviceToHost));
+                CU(cudaMemcpy(logits_all + (size_t) (all_off + t) * V, logits_d, (size_t) nb_ * V * sizeof(float), cudaMemcpyDeviceToHost));
             }
-            if (logits_last) memcpy(logits_last, logits_all + (size_t) (B - 1) * V, (size_t) V * sizeof(float));
+            if (logits_last) memcpy(logits_last, logits_all + (size_t) (all_off + B - 1) * V, (size_t) V * sizeof(float));
         } else if (logits_last) {
             read(hc_head_read, output_norm, cur, B);
             prof("read/write");
             mm(out_head, cur + (size_t) (B - 1) * E, E, logits_d, V, 1);
             prof("head");
             CU(cudaMemcpy(logits_last, logits_d, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost));
-        } else {
-            CU(cudaDeviceSynchronize());
         }
+    }
+
+    // One forward pass over B consecutive tokens (B <= Bmax).
+    // logits_last: [V] for the last token; logits_all: [B][V]. Either may be null.
+    void forward(const int32_t * tokens, int B, float * logits_last, float * logits_all) {
+        if (n_pos + B > opt.n_ctx) throw std::runtime_error("context full");
+        const double t_start = now_ms();
+        const double e0 = tm.expert_ms;
+        xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
+        const bool piped = has_other && (B > Bset || (B >= 32 && !dump && !profile));
+        if (!piped) {
+            if (B > Bset) throw std::runtime_error("batch too large for one set");
+            use(0);
+            embed(tokens, B, n_pos);
+            if (dump) dumps.assign(n_layer, {});
+            if (profile) { cudaDeviceSynchronize(); prof_t = now_ms(); }
+            for (int il = 0; il < n_layer; ++il) {
+                Layer & l = layers[il];
+                layer_mixer(l);
+                if (l.n_ff_exp) {
+                    const auto job = moe_front(l, B);
+                    layer_moe_finish(l, job());
+                } else if (l.n_ff) {
+                    layer_dense_ffn(l);
+                }
+                if (dump) {
+                    dumps[il].resize((size_t) E * S);
+                    CU(cudaMemcpy(dumps[il].data(), streams + (size_t) (B - 1) * E * S, (size_t) E * S * sizeof(float),
+                                  cudaMemcpyDeviceToHost));
+                }
+            }
+            head(B, logits_last, logits_all, 0);
+        } else {
+            // Two halves, one behind the other: while the CPU computes the experts of one
+            // half, the GPU runs the mixer of the other. Per layer the first half goes
+            // first, so the recurrent state and the attention caches see the tokens in order.
+            const int nA = B / 2;
+            use(0); embed(tokens, nA, n_pos);
+            use(1); embed(tokens + nA, B - nA, n_pos + nA);
+            for (int il = 0; il < n_layer; ++il) {
+                Layer & l = layers[il];
+                for (int half = 0; half < 2; ++half) {
+                    if (pending == half) finish_pending();     // its previous layer must be complete
+                    use(half);
+                    layer_mixer(l);
+                    if (l.n_ff_exp) {
+                        auto job = moe_front(l, nB);
+                        finish_pending();                      // the pool runs one job at a time
+                        cpu_layer = il;
+                        cpu_job = std::async(std::launch::async, std::move(job));
+                        pending = half;
+                    } else if (l.n_ff) {
+                        layer_dense_ffn(l);
+                    }
+                }
+            }
+            finish_pending();
+            if (logits_all) { use(0); head(nA, nullptr, logits_all, 0); }
+            use(1);
+            head(B - nA, logits_last, logits_all, nA);
+        }
+        if (!logits_last && !logits_all) CU(cudaDeviceSynchronize());
         n_pos += B;
         const uint64_t before = tm.tokens;
         tm.tokens += B;
