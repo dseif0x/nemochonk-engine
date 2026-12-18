@@ -87,6 +87,23 @@ Needs CUDA 12+ and a CPU with AVX-512. `-DNC_CUDA_ARCH` and `-DNC_MARCH` change
 the targets. The model is the llama.cpp GGUF made with
 `convert_hf_to_gguf.py --mistral-format --outtype bf16` (MXFP4 experts are kept).
 
+## Container image
+
+Every push to `main` builds `ghcr.io/dseif0x/nemochonk-engine` (tags `latest`
+and `sha-<commit>`), compiled for sm_89 and `-march=znver4`. The CUDA runtime is
+linked statically, so the image is plain Ubuntu plus the three binaries; the
+GPU driver comes from the NVIDIA container runtime.
+
+```sh
+docker run --gpus all -p 8080:8080 -v /models:/models -v nc-state:/state \
+    ghcr.io/dseif0x/nemochonk-engine \
+    -m /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf \
+    --host 0.0.0.0 --port 8080 --hot-file /state/hot.bin
+```
+
+The container runs as UID 1000; the model file must be readable and the
+directory of the hot file writable for it.
+
 ## Server
 
 ```sh
