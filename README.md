@@ -8,8 +8,9 @@ model. It reads the llama.cpp GGUF (`MXFP4_MOE`: MXFP4 experts, BF16 dense).
 
 ## Status
 
-The forward pass is complete, checked against llama.cpp, and fast. It still takes
-token ids on the command line: tokenizer, chat template and server come next.
+Usable: `nc-server` speaks the OpenAI chat API (streaming, reasoning, tool calls)
+and generates about twice as fast as llama.cpp on the same machine, far more at
+long context.
 
 | | |
 |---|---|
@@ -18,7 +19,9 @@ token ids on the command line: tokenizer, chat template and server come next.
 | Native MXFP4 experts on the GPU + hot-expert VRAM cache | done |
 | FP8 E4M3 dense weights (the format the model was trained for) | done |
 | Batched prefill, GPU top-k for the sparse attention | done |
-| Tokenizer, chat template, OpenAI-compatible server | planned |
+| Tokenizer (tekken BPE), token-for-token equal to llama.cpp | done |
+| Chat template, rendered to token ids in C++ | done |
+| OpenAI-compatible server with prompt reuse across turns | done |
 | MTP head (speculative decoding) | planned |
 
 ## Numbers
@@ -65,16 +68,52 @@ Per token, 10 of 512 experts run in each of the 28 MoE layers.
 
 ```sh
 cmake -B build -G Ninja && cmake --build build
-./build/nc-run -m NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf --tokens 1,2599,9056 --gen 32
+```
+
+Needs CUDA 12+ and a CPU with AVX-512. `-DNC_CUDA_ARCH` and `-DNC_MARCH` change
+the targets. The model is the llama.cpp GGUF made with
+`convert_hf_to_gguf.py --mistral-format --outtype bf16` (MXFP4 experts are kept).
+
+## Server
+
+```sh
+./build/nc-server -m NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf \
+    --host 0.0.0.0 --port 8080 --ctx 32768 --hot-file /var/lib/nemochonk/hot.bin
+```
+
+| endpoint | |
+|---|---|
+| `POST /v1/chat/completions` | messages, `stream`, `tools`, `temperature`, `top_p`, `top_k`, `seed`, `max_tokens`, `stop`, `reasoning_effort` (low, high, max), `response_format` with a JSON schema (passed to the model, not enforced) |
+| `POST /v1/completions` | raw prompt; control tokens such as `[INST]` are parsed |
+| `GET /v1/models`, `GET /health` | |
+| `POST /tokenize`, `POST /apply-template` | debugging: token ids of a text, the rendered prompt of a chat request |
+
+- The model's reasoning comes back as `reasoning_content`, tool calls as
+  `tool_calls`. Message text never becomes a control token.
+- One request at a time; others wait.
+- Prompt reuse: a request that extends the previous conversation only pays for
+  the new tokens. The recurrent layers cannot rewind, so the engine keeps one
+  checkpoint at the end of each prompt and rolls back to it when the next request
+  continues from there (the usual case: the client drops the reasoning).
+- `--hot-file` remembers which experts were hot; they are back in VRAM 0.6 s
+  after the next start. Without it the first few hundred tokens run slower.
+- Options: `--ctx N` (each 1,000 tokens of context cost 20 MB of VRAM, taken
+  from the expert cache), `--batch N`, `--threads N`, `--alias name`,
+  `--api-key k` (or `NC_API_KEY`), `--reasoning-effort low|high|max` (default for
+  requests that do not say), `--expert-cache-mb N`, `--bf16`.
+
+## nc-run
+
+Token ids in, token ids out, for benchmarks and checks:
+
+```sh
+./build/nc-run -m model.gguf --tokens 1,2599,9056 --gen 32
 ```
 
 Options: `--tokens-file f`, `--batch N` (prefill batch, default 32), `--ctx N`,
 `--threads N` (physical cores), `--expert-cache-mb N` (0 turns the VRAM cache off),
 `--hot-file f`, `--bf16`, `--bf16-head`, `--dump-logits f`, `--dump-layers f`.
 `NC_PROFILE=1` prints the time per stage, `NC_PREFAULT=1` faults the model in at start.
-
-Needs CUDA 12+ and a CPU with AVX-512. `-DNC_CUDA_ARCH` and `-DNC_MARCH` change
-the targets.
 
 ## Correctness
 
@@ -89,6 +128,10 @@ logits, the residual streams per layer and the MoE intermediates; `tools/compare
 - Same experts in the same order; argmax equal at 19 of 20 positions, the one
   difference is a near tie; logit cosine 0.997 to 1.0.
 - Batch sizes 1, 8 and 32 agree to 1e-6 on 601 positions.
+- Tokenizer: identical ids to `llama-tokenize` on 150,000 tokens of prose, code
+  and an edge-case file (numbers, mixed case, scripts, emoji, whitespace runs).
+- Chat template: `tools/template_check.py` renders requests with the original
+  Jinja template and compares with the C++ renderer (7 cases, all equal).
 
 The rest of the gap is the reference, not the engine: ggml's CPU backend rounds
 activations to BF16 in dense products and quantizes them to 8 bits (Q8_0) before
@@ -100,4 +143,5 @@ tokens (it runs and generates sensibly at 29K, but has no reference comparison).
 
 ## License
 
-MIT. The model has its own license.
+MIT. The model has its own license. `third_party/` holds nlohmann/json and
+cpp-httplib (both MIT).

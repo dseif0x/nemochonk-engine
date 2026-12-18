@@ -693,7 +693,38 @@ struct Engine::Impl {
         }
     }
 
+    // The recurrent state at one position (the attention caches are positional and need no copy).
+    std::vector<float *> ck_conv, ck_state;
+    int ck_pos = -1;
+    void checkpoint() {
+        const size_t cb = (size_t) gC * (gK - 1) * sizeof(float), sb = (size_t) gH * gV * gD * sizeof(float);
+        if (ck_conv.empty()) {
+            for (auto & l : layers) {
+                ck_conv.push_back(l.recr ? dalloc<float>(cb / sizeof(float)) : nullptr);
+                ck_state.push_back(l.recr ? dalloc<float>(sb / sizeof(float)) : nullptr);
+            }
+        }
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (!layers[i].recr) continue;
+            CU(cudaMemcpy(ck_conv[i], layers[i].conv_state, cb, cudaMemcpyDeviceToDevice));
+            CU(cudaMemcpy(ck_state[i], layers[i].state, sb, cudaMemcpyDeviceToDevice));
+        }
+        ck_pos = n_pos;
+    }
+    bool rollback() {
+        if (ck_pos < 0) return false;
+        const size_t cb = (size_t) gC * (gK - 1) * sizeof(float), sb = (size_t) gH * gV * gD * sizeof(float);
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (!layers[i].recr) continue;
+            CU(cudaMemcpy(layers[i].conv_state, ck_conv[i], cb, cudaMemcpyDeviceToDevice));
+            CU(cudaMemcpy(layers[i].state, ck_state[i], sb, cudaMemcpyDeviceToDevice));
+        }
+        n_pos = ck_pos;
+        return true;
+    }
+
     void reset() {
+        ck_pos = -1;
         n_pos = 0;
         for (auto & l : layers) {
             if (l.recr) {
@@ -710,6 +741,11 @@ int Engine::n_vocab() const { return p_->V; }
 int Engine::n_embd() const { return p_->E; }
 int Engine::pos() const { return p_->n_pos; }
 void Engine::reset() { p_->reset(); }
+void Engine::checkpoint() { p_->checkpoint(); }
+bool Engine::rollback() { return p_->rollback(); }
+int Engine::checkpoint_pos() const { return p_->ck_pos; }
+int Engine::n_ctx() const { return p_->opt.n_ctx; }
+const Gguf & Engine::gguf() const { return p_->gg; }
 void Engine::decode(int32_t token, float * logits) { p_->decode(&token, 1, logits, nullptr); }
 void Engine::decode(const int32_t * tokens, int n, float * logits_last, float * logits_all) {
     p_->decode(tokens, n, logits_last, logits_all);

@@ -32,6 +32,13 @@ public:
     int n_embd() const;
     int pos() const;
     void reset();
+    // One checkpoint of the recurrent state: rollback() returns to the position where
+    // checkpoint() was called (used to drop a generated answer and continue the prompt).
+    void checkpoint();
+    bool rollback();
+    int checkpoint_pos() const;   // -1: none
+    int n_ctx() const;
+    const class Gguf & gguf() const;
 
     // Runs one token through the trunk. If logits != nullptr, also computes the
     // output logits into it (n_vocab floats).
