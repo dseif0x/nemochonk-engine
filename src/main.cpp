@@ -19,6 +19,7 @@ int main(int argc, char ** argv) {
     nc::EngineOptions opt;
     std::string tokens_arg, dump_logits, dump_layers;
     int n_gen = 0;
+    size_t n_batch = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(1); } return argv[++i]; };
@@ -33,6 +34,7 @@ int main(int argc, char ** argv) {
             fclose(f);
         }
         else if (a == "--expert-cache-mb") opt.expert_cache_mb = atoi(next().c_str());
+        else if (a == "--batch") opt.n_batch = atoi(next().c_str());
         else if (a == "--bf16") opt.fp8 = false;
         else if (a == "--bf16-head") opt.fp8_head = false;
         else if (a == "--hot-file") opt.hot_file = next();
@@ -43,10 +45,11 @@ int main(int argc, char ** argv) {
     }
     if (opt.model_path.empty() || tokens_arg.empty()) {
         fprintf(stderr, "usage: nc-run -m model.gguf --tokens 1,2,3 [--gen N] [--ctx N] [--threads N]\n"
-                        "              [--tokens-file f] [--expert-cache-mb N] [--hot-file f] [--bf16] [--bf16-head]\n"
+                        "              [--tokens-file f] [--expert-cache-mb N] [--hot-file f] [--batch N] [--bf16] [--bf16-head]\n"
                         "              [--dump-logits file] [--dump-layers file]\n");
         return 1;
     }
+    n_batch = (size_t) std::max(1, opt.n_batch);
     std::vector<int32_t> tokens;
     {
         std::stringstream ss(tokens_arg);
@@ -59,14 +62,22 @@ int main(int argc, char ** argv) {
         FILE * fl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
 
         double t0 = now_ms();
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            const bool last = i + 1 == tokens.size();
-            if (last && !dump_layers.empty()) eng.set_dump_layers(true);
-            eng.decode(tokens[i], (fl || last) ? logits.data() : nullptr);
+        const size_t n_head_tok = dump_layers.empty() ? tokens.size() : tokens.size() - 1;
+        std::vector<float> all;
+        for (size_t i = 0; i < n_head_tok; i += n_batch) {
+            const int n = (int) std::min<size_t>(n_batch, n_head_tok - i);
+            if (fl) all.resize((size_t) n * eng.n_vocab());
+            eng.decode(tokens.data() + i, n, logits.data(), fl ? all.data() : nullptr);
+            if (fl) fwrite(all.data(), sizeof(float), all.size(), fl);
+        }
+        if (n_head_tok < tokens.size()) {   // the last token alone, with the layer dump
+            eng.set_dump_layers(true);
+            eng.decode(tokens.back(), logits.data());
             if (fl) fwrite(logits.data(), sizeof(float), logits.size(), fl);
         }
         double t1 = now_ms();
-        fprintf(stderr, "prompt: %zu tokens, %.1f ms/token\n", tokens.size(), (t1 - t0) / tokens.size());
+        fprintf(stderr, "prompt: %zu tokens in %.2f s, %.1f tok/s\n", tokens.size(), (t1 - t0) / 1000,
+                tokens.size() * 1000.0 / (t1 - t0));
         if (fl) fclose(fl);
         if (!dump_layers.empty()) {
             FILE * f = fopen(dump_layers.c_str(), "wb");
@@ -90,10 +101,9 @@ int main(int argc, char ** argv) {
             t1 = now_ms();
             const nc::Timings & tm = eng.timings();
             printf("\n");
-            fprintf(stderr, "gen: %d tokens, %.2f tok/s (%.1f ms/token: gpu %.1f, experts %.1f, top-k sync %.1f)\n",
+            fprintf(stderr, "gen: %d tokens, %.2f tok/s (%.1f ms/token: gpu %.1f, cpu experts %.1f)\n",
                     n_gen, n_gen * 1000.0 / (t1 - t0), (t1 - t0) / n_gen,
-                    (tm.dense_ms - before.dense_ms) / n_gen, (tm.expert_ms - before.expert_ms) / n_gen,
-                    (tm.sync_ms - before.sync_ms) / n_gen);
+                    (tm.dense_ms - before.dense_ms) / n_gen, (tm.expert_ms - before.expert_ms) / n_gen);
             fprintf(stderr, "experts: %.1f %% on the GPU, %llu uploads (%.1f ms)\n",
                     100.0 * (tm.expert_hits - before.expert_hits) / std::max<uint64_t>(1, tm.expert_calls - before.expert_calls),
                     (unsigned long long) (tm.expert_uploads - before.expert_uploads), tm.upload_ms - before.upload_ms);

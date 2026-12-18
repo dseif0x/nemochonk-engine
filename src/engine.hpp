@@ -9,7 +9,8 @@ namespace nc {
 struct EngineOptions {
     std::string model_path;
     int n_ctx = 8192;
-    int n_threads = 8;
+    int n_threads = 8;             // CPU threads for expert misses (physical cores)
+    int n_batch = 32;              // tokens per forward pass during prefill
     int expert_cache_mb = -1;      // VRAM for hot experts; -1: whatever is free, 0: off
     bool fp8 = true;               // dense weights as FP8 E4M3 blocks (the trained format) instead of BF16
     bool fp8_head = true;          // also the output head
@@ -17,7 +18,7 @@ struct EngineOptions {
 };
 
 struct Timings {
-    double dense_ms = 0, expert_ms = 0, sync_ms = 0;
+    double dense_ms = 0, expert_ms = 0;
     double upload_ms = 0;
     uint64_t tokens = 0, expert_calls = 0, expert_hits = 0, expert_uploads = 0;
 };
@@ -35,6 +36,8 @@ public:
     // Runs one token through the trunk. If logits != nullptr, also computes the
     // output logits into it (n_vocab floats).
     void decode(int32_t token, float * logits);
+    // Batched (prefill): logits_last [n_vocab] of the final token, logits_all [n][n_vocab]; either may be null.
+    void decode(const int32_t * tokens, int n, float * logits_last, float * logits_all = nullptr);
 
     // Debug: copy of the residual streams [n_embd][3] after layer il of the last decode.
     void set_dump_layers(bool on);

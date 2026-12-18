@@ -6,7 +6,7 @@
 #include "cpu_expert.hpp"
 
 #include <immintrin.h>
-#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -19,11 +19,12 @@ inline float e8m0_half(uint8_t e) {
     float f; memcpy(&f, &bits, 4); return f;
 }
 
-// y[r] = sum_i W[r][i] * x[i]; W: rows x (nblk*32) MXFP4, row-major.
-void mxfp4_matvec(const uint8_t * W, int rows, int nblk, const float * x, float * y) {
+} // namespace
+
+void mxfp4_matvec(const uint8_t * W, int r0, int r1, int nblk, const float * x, float * y) {
     const __m128i lut  = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     const __m128i mask = _mm_set1_epi8(0x0f);
-    for (int r = 0; r < rows; ++r) {
+    for (int r = r0; r < r1; ++r) {
         const uint8_t * p = W + (size_t) r * nblk * 17;
         __m512 acc0 = _mm512_setzero_ps();
         __m512 acc1 = _mm512_setzero_ps();
@@ -41,96 +42,72 @@ void mxfp4_matvec(const uint8_t * W, int rows, int nblk, const float * x, float 
     }
 }
 
-// Verification mode: quantize activations to Q8_0 blocks (32 values, fp16 scale)
-// exactly like ggml's CPU backend does before an MXFP4 dot product.
-void q8_0_roundtrip(float * x, int n) {
-    for (int b = 0; b < n / 32; ++b) {
-        float amax = 0.0f;
-        for (int i = 0; i < 32; ++i) amax = std::max(amax, fabsf(x[b * 32 + i]));
-        const float d = amax / 127.0f;
-        const float id = d ? 1.0f / d : 0.0f;
-        const float dh = _cvtsh_ss(_cvtss_sh(d, 0));
-        for (int i = 0; i < 32; ++i) x[b * 32 + i] = roundf(x[b * 32 + i] * id) * dh;
+void relu_sqr_clamp(float * h, int n, float c) {
+    for (int i = 0; i < n; ++i) {
+        float v = h[i];
+        if (c > 0) v = c * tanhf(v / c);
+        v = v > 0 ? v : 0;
+        h[i] = v * v;
     }
 }
 
-} // namespace
-
-bool g_ref_q8 = false;
-
-ExpertPool::ExpertPool(int n_threads) {
-    for (int i = 0; i < n_threads; ++i) {
-        threads_.emplace_back([this] { worker(); });
-    }
+ThreadPool::ThreadPool(int n_workers) {
+    for (int i = 0; i < n_workers; ++i) threads_.emplace_back([this] { worker(); });
 }
 
-ExpertPool::~ExpertPool() {
+ThreadPool::~ThreadPool() {
     {
         std::lock_guard<std::mutex> lk(mu_);
-        stop_ = true;
+        stop_.store(true);
     }
     cv_.notify_all();
     for (auto & t : threads_) t.join();
 }
 
-void ExpertPool::worker() {
-    std::vector<float> h(8192);
+void ThreadPool::drain() {
+    for (;;) {
+        const int i = next_.fetch_add(1, std::memory_order_relaxed);
+        if (i >= n_) break;
+        fn_(ctx_, i);
+    }
+}
+
+void ThreadPool::worker() {
+    using clock = std::chrono::steady_clock;
     uint64_t seen = 0;
     for (;;) {
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-            if (stop_) return;
-            seen = gen_;
+        // spin for a while, then sleep
+        const auto t0 = clock::now();
+        int spins = 0;
+        while (gen_.load(std::memory_order_acquire) == seen && !stop_.load(std::memory_order_relaxed)) {
+            _mm_pause();
+            if ((++spins & 1023) == 0 && clock::now() - t0 > std::chrono::milliseconds(2)) {
+                std::unique_lock<std::mutex> lk(mu_);
+                sleepers_.fetch_add(1);
+                cv_.wait(lk, [&] { return stop_.load() || gen_.load() != seen; });
+                sleepers_.fetch_sub(1);
+            }
         }
-        run_jobs(h.data());
-        if (pending_.fetch_sub(1) == 1) {
-            std::lock_guard<std::mutex> lk(mu_);
-            done_cv_.notify_all();
-        }
+        if (stop_.load()) return;
+        seen = gen_.load(std::memory_order_acquire);
+        drain();
+        active_.fetch_sub(1, std::memory_order_release);
     }
 }
 
-void ExpertPool::run_jobs(float * h) {
-    for (;;) {
-        int j = next_.fetch_add(1);
-        if (j >= n_jobs_) break;
-        const ExpertJob & job = jobs_[j];
-        const float * x = job.x;
-        float xq[1024];
-        if (g_ref_q8) {
-            memcpy(xq, job.x, job.n_lat * sizeof(float));
-            q8_0_roundtrip(xq, job.n_lat);
-            x = xq;
-        }
-        mxfp4_matvec(job.up, job.n_ff, job.n_lat / 32, x, h);
-        // squared ReLU with the tanh clamp: relu(c*tanh(h/c))^2
-        const float c = job.clamp;
-        for (int i = 0; i < job.n_ff; ++i) {
-            float v = h[i];
-            if (c > 0) v = c * tanhf(v / c);
-            v = v > 0 ? v : 0;
-            h[i] = v * v;
-        }
-        if (g_ref_q8) q8_0_roundtrip(h, job.n_ff);
-        mxfp4_matvec(job.down, job.n_lat, job.n_ff / 32, h, job.out);
-    }
-}
-
-void ExpertPool::run(const ExpertJob * jobs, int n) {
-    jobs_ = jobs;
-    n_jobs_ = n;
+void ThreadPool::run(int n, void (*fn)(void *, int), void * ctx) {
+    if (n <= 0) return;
+    fn_ = fn; ctx_ = ctx; n_ = n;
     next_.store(0);
-    pending_.store((int) threads_.size());
+    active_.store((int) threads_.size());
     {
+        // the lock orders the generation bump against a worker about to sleep
         std::lock_guard<std::mutex> lk(mu_);
-        ++gen_;
+        gen_.fetch_add(1, std::memory_order_release);
     }
-    cv_.notify_all();
-    std::vector<float> h(8192);
-    run_jobs(h.data());
-    std::unique_lock<std::mutex> lk(mu_);
-    done_cv_.wait(lk, [&] { return pending_.load() == 0; });
+    if (sleepers_.load() > 0) cv_.notify_all();
+    drain();
+    while (active_.load(std::memory_order_acquire) != 0) _mm_pause();
 }
 
 } // namespace nc

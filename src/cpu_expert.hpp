@@ -8,39 +8,43 @@
 
 namespace nc {
 
-// One routed expert applied to one latent vector:
-// out = down * act(up * x), all in the expert's MXFP4 blocks.
-struct ExpertJob {
-    const uint8_t * up;    // [n_ff rows][n_lat]  MXFP4
-    const uint8_t * down;  // [n_lat rows][n_ff]  MXFP4
-    const float *   x;     // [n_lat]
-    float *         out;   // [n_lat]
-    int             n_lat;
-    int             n_ff;
-    float           clamp;
-};
+// y[r] = sum_c W[r][c] * x[c] for rows [r0, r1) of an MXFP4 matrix (row-major,
+// nblk blocks of 32 weights per row), computed directly on the 4-bit blocks (AVX-512).
+void mxfp4_matvec(const uint8_t * W, int r0, int r1, int nblk, const float * x, float * y);
 
-extern bool g_ref_q8;   // verification mode: emulate ggml-cpu activation quantization
+// Squared ReLU with the tanh clamp, in place: relu(c*tanh(h/c))^2
+void relu_sqr_clamp(float * h, int n, float clamp);
 
-class ExpertPool {
+// Fork-join pool for short tasks. Workers spin briefly between calls so that the
+// 28 MoE layers of a token do not each pay a wake-up.
+class ThreadPool {
 public:
-    explicit ExpertPool(int n_threads);
-    ~ExpertPool();
-    void run(const ExpertJob * jobs, int n);   // blocks until all jobs are done
+    explicit ThreadPool(int n_workers);
+    ~ThreadPool();
+    int size() const { return (int) threads_.size() + 1; }
+
+    // Runs fn(ctx, i) for i in [0, n) on the workers and the caller; returns when all are done.
+    void run(int n, void (*fn)(void *, int), void * ctx);
+
+    template <typename F> void parallel_for(int n, F && f) {
+        run(n, [](void * c, int i) { (*static_cast<F *>(c))(i); }, &f);
+    }
 
 private:
     void worker();
-    void run_jobs(float * scratch);
+    void drain();
 
     std::vector<std::thread> threads_;
     std::mutex mu_;
-    std::condition_variable cv_, done_cv_;
-    bool stop_ = false;
-    uint64_t gen_ = 0;
-    const ExpertJob * jobs_ = nullptr;
-    int n_jobs_ = 0;
+    std::condition_variable cv_;
+    std::atomic<bool> stop_{false};
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<int> sleepers_{0};
+    void (*fn_)(void *, int) = nullptr;
+    void * ctx_ = nullptr;
+    int n_ = 0;
     std::atomic<int> next_{0};
-    std::atomic<int> pending_{0};
+    std::atomic<int> active_{0};
 };
 
 } // namespace nc
