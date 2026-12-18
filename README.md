@@ -34,14 +34,18 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 |---|---|---|
 | Generation, short context | 50 tok/s with speculation, 43 without (44 and 41 in fresh chats through the server) | 20.5 tok/s |
 | Generation at 29K context | 34 tok/s | 1.3 tok/s at 26K |
-| Prefill, 4,096-token prompt | 1,450 tok/s | 294 tok/s |
-| Prefill, 29K-token prompt | 1,115 tok/s | |
-| Prefill of 4,096 tokens at position 250,000 | 900 tok/s | |
+| Prefill, 4,096-token prompt | 1,400 tok/s | 294 tok/s |
+| Prefill, 16K-token prompt | 2,170 tok/s | |
+| Prefill, 29K-token prompt | 1,500 tok/s | |
+| Prefill of 16K tokens at position 230,000 | 1,300 tok/s | |
+| 239K-token prompt through the server (`--ctx 262144`), then find one sentence in it | 175 s (1,370 tok/s), found | |
 | Generation at position 250,000 (no speculation) | 33 tok/s | |
 | VRAM | 11.5 GB (4.3 dense, 6.6 expert cache) | 11.4 GB |
 
-Prefill runs up to 4,096 tokens as one batch (`--batch`). At that size nearly
-every expert of a layer is used by some token, so the work turns into ordinary
+Prefill takes up to 16,384 tokens at a time (`--wide`). They walk the layers as
+sub-batches of 4,096 (`--batch`), one behind the other, each with its own
+residual streams; the experts of a layer run once for all of them. At that size
+every expert of a layer is used by many tokens, so the work turns into ordinary
 matrix products, and those go to the tensor cores:
 
 - Dense layers: FP8 weights and activations are expanded to fp16 with a
@@ -57,10 +61,10 @@ Batches below 1,024 tokens use the older path: two halves that run one behind
 the other, so the CPU computes one half's uncached experts while the GPU runs
 the other half's mixers.
 
-What limits it: one batch still moves 20 to 45 GB of expert weights from RAM to
-the card, and that transfer is what the GPU waits for (a third of the time);
-with around 80 tokens per expert the products themselves are bound by reading
-the fp16 weights, not by arithmetic. The hard ceiling is far above: the card's
+What limits it: every expert pass moves most of the 48 GB of expert weights from
+RAM to the card, which is why wider batches are faster per token (4,096 tokens:
+1,400 tok/s, 16,384: 2,170). At long context the indexer and the top-k over all
+earlier positions take as long as the experts. The hard ceiling is far above: the card's
 fp16 peak (about 110 TFLOPS measured) would allow about 12,000 tok/s for this
 model. `NC_TURBO_MIN=0` turns the large-batch path
 off, `NC_GEMM_MIN_B=0` cuBLAS altogether.
@@ -153,7 +157,7 @@ preloading; it is just not updated at exit.
 - `--hot-file` remembers which experts were hot; they are back in VRAM 0.6 s
   after the next start. Without it the first few hundred tokens run slower.
 - Options: `--ctx N` (each 1,000 tokens of context cost about 6 MB of VRAM, taken
-  from the expert cache), `--batch N` (prefill batch, default 4096; scratch memory for it comes out of the expert cache, `--batch 256` gives the cache about 2 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`,
+  from the expert cache), `--batch N` and `--wide N` (prefill sub-batch and tokens per expert pass, defaults 4096 and 16384; their scratch memory comes out of the expert cache, `--batch 256` gives the cache about 2.5 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`,
   `--api-key k` (or `NC_API_KEY`, or `--api-key-file f`: first line of the file), `--reasoning-effort low|high|max` (default for
   requests that do not say), `--expert-cache-mb N`, `--no-spec` (no speculative decoding), `--bf16`.
 - `timings.draft_n` and `timings.draft_n_accepted` in the response count the guesses.
@@ -166,7 +170,7 @@ Token ids in, token ids out, for benchmarks and checks:
 ./build/nc-run -m model.gguf --tokens 1,2599,9056 --gen 32
 ```
 
-Options: `--tokens-file f`, `--batch N` (prefill batch, default 4096), `--ctx N`, `--kv-f32`,
+Options: `--tokens-file f`, `--batch N`, `--wide N` (prefill, defaults 4096 and 16384), `--ctx N`, `--kv-f32`,
 `--threads N` (physical cores), `--expert-cache-mb N` (0 turns the VRAM cache off),
 `--hot-file f`, `--spec` (generate with speculative decoding), `--no-mtp` (do not load
 the MTP layer), `--bf16`, `--bf16-head`, `--dump-logits f`, `--dump-layers f`.
@@ -194,8 +198,11 @@ logits, the residual streams per layer and the MoE intermediates; `tools/compare
   99 % of the positions, KL 0.001, perplexity 3.751 against 3.735 where the
   sparse attention is active.
 - Large-batch prefill (fp16 products) against the small-batch path (fp32) on
-  4,096 tokens: same top token at 99.1 % of the positions, KL 0.0006, perplexity
-  4.547 against 4.553.
+  4,096 tokens: same top token at 99.3 % of the positions, KL 0.0005, perplexity
+  4.548 against 4.553; split into four sub-batches with a shared expert pass:
+  99.4 %, KL 0.0007, 4.552.
+- `tools/needle_test.py` hides a sentence in a long prompt and asks for it:
+  found at 60K and at 239K tokens.
 - Tokenizer: identical ids to `llama-tokenize` on 150,000 tokens of prose, code
   and an edge-case file (numbers, mixed case, scripts, emoji, whitespace runs).
 - Chat template: `tools/template_check.py` renders requests with the original

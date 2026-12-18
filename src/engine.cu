@@ -990,13 +990,31 @@ struct Engine::Impl : Scratch {
 
     std::vector<int> t_re; std::vector<float> t_rw;   // routing of the batch: expert and weight per (token, k)
 
+    // Wide prefill: up to w_cap tokens go through a layer as sub-batches of Bcap tokens with
+    // their own residual streams, and share one expert pass (each expert is fetched once).
+    int w_cap = 0;                                  // tokens per expert pass
+    std::vector<float *> w_streams;                 // residual streams of the sub-batches
+
     void turbo_init() {
-        const size_t Pt = (size_t) Bcap * n_used;
+        const int K = std::max(1, std::min(opt.n_wide / Bcap, 16));
+        w_cap = K * Bcap;
+        w_streams.assign(K, nullptr);
+        w_streams[0] = streams;
+        for (int k = 1; k < K; ++k) w_streams[k] = dalloc<float>((size_t) Bcap * E * S);
+        // the per-token MoE buffers of set 0 hold all sub-batches
+        const size_t ms = n_expert + n_lat, N = w_cap;
+        if (K > 1) {
+            cudaFree(moe_logits); cudaFree(lat_out); cudaFree(d_miss); cudaFreeHost(h_moe); cudaFreeHost(h_lat);
+            dev_bytes -= (size_t) Bcap * (ms + 2 * n_lat) * sizeof(float);
+            moe_logits = dalloc<float>(N * ms); lat_out = dalloc<float>(N * n_lat); d_miss = dalloc<float>(N * n_lat);
+            h_moe = pinned<float>(N * ms); h_lat = pinned<float>(N * n_lat);
+        }
+        const size_t Pt = N * n_used;
         t_pairs_cap = (int) Pt;
         t_wave_pairs = (int) std::min<size_t>(Pt, 8192);
         t_raw = (size_t) 2 * xc_nff * (n_lat / 32) * 17;
-        t_hctl = pinned<int>(3 * Pt); t_dctl = dalloc<int>(3 * Pt);
-        t_xh = dalloc<__half>(Pt * n_lat); t_o = dalloc<float>(Pt * n_lat);
+        t_hctl = pinned<int>(2 * Pt); t_dctl = dalloc<int>(2 * Pt);
+        t_xh = dalloc<__half>((size_t) t_wave_pairs * n_lat); t_o = dalloc<float>((size_t) t_wave_pairs * n_lat);
         t_h = dalloc<float>((size_t) t_wave_pairs * xc_nff); t_hh = dalloc<__half>((size_t) t_wave_pairs * xc_nff);
         t_w = dalloc<__half>((size_t) T_WAVE * 2 * xc_nff * n_lat);
         t_xinv = dalloc<float>(1); t_alpha = dalloc<float>(2 * T_WAVE);
@@ -1012,16 +1030,30 @@ struct Engine::Impl : Scratch {
         t_re.resize(Pt); t_rw.resize(Pt);
     }
 
-    void moe_turbo(Layer & l, int B) {
-        const int il = (int) (&l - layers.data());
-        const int nff = l.n_ff_exp;
+    // The MoE layer of a wide batch in three steps. Front and tail run per sub-batch, the
+    // expert pass once for all N tokens of the batch.
+    void moe_wide_front(Layer & l, int off, int B) {         // off: first token of the sub-batch
         const int ms = n_expert + n_lat;
-        mm(l.gate_inp, routed, E, moe_logits, ms, B);
-        mm(l.latent_down, routed, E, moe_logits + n_expert, ms, B);
+        mm(l.gate_inp, routed, E, moe_logits + (size_t) off * ms, ms, B);
+        mm(l.latent_down, routed, E, moe_logits + (size_t) off * ms + n_expert, ms, B);
+        prof("moe dense");
+    }
+    void moe_wide_tail(Layer & l, int off, int B) {
+        const int nff = l.n_ff_exp;
+        read(l.hc_ffn_read, l.ffn_norm, cur, B);
         mm(l.up_shexp, cur, E, sh_h, nff, B);
         k_relu_sqr<<<nb((size_t) B * nff), 256>>>(sh_h, B * nff, clamp);
         mm(l.down_shexp, sh_h, nff, sh_o, E, B);
-        prof("moe dense");
+        k_rms_norm<<<B, 256>>>(lat_out + (size_t) off * n_lat, l.routed_norm, lat_n, n_lat, rms_eps);
+        mm(l.latent_up, lat_n, n_lat, upd, E, B);
+        k_add<<<nb((size_t) B * E), 256>>>(upd, sh_o, B * E);
+        prof("moe tail");
+        write(l.hc_ffn_mix, l.hc_ffn_write, upd, B);
+    }
+    void moe_wide_experts(Layer & l, int B) {                // B: all tokens of the batch
+        const int il = (int) (&l - layers.data());
+        const int nff = l.n_ff_exp;
+        const int ms = n_expert + n_lat;
         CU(cudaMemcpy(h_moe, moe_logits, (size_t) B * ms * sizeof(float), cudaMemcpyDeviceToHost));
 
         // routing on the host, tokens split over the threads
@@ -1039,70 +1071,73 @@ struct Engine::Impl : Scratch {
             wsum = std::max(wsum, 6.103515625e-5f);
             for (int i = 0; i < nu; ++i) { re[t * nu + i] = order[i]; rw[t * nu + i] = prob[order[i]] / wsum * wsc; }
         });
-        // pairs sorted by expert
         const int Pn = B * n_used;
-        int cnt[513] = {0}, off[513];
+        int cnt[512] = {0};
         for (int i = 0; i < Pn; ++i) ++cnt[re[i]];
-        off[0] = 0;
-        for (int e = 0; e < n_expert; ++e) off[e + 1] = off[e] + cnt[e];
-        int * h_tok = t_hctl, * h_tokpair = t_hctl + t_pairs_cap; float * h_w = (float *) (t_hctl + 2 * (size_t) t_pairs_cap);
-        // experts with few tokens that are not in VRAM go to the CPU: a transfer and two tiny
-        // matrix products cost more than reading the expert once
+        // Experts with few tokens that are not in VRAM go to the CPU: a transfer and two tiny
+        // matrix products cost more than reading the expert once. Of the rest, those already in
+        // VRAM come first: the GPU works on them while the first uploads arrive.
         bool on_cpu[512];
-        miss.clear();
-        for (int e = 0; e < n_expert; ++e)
+        int ord[512], n_ord = 0, off[512];
+        for (int e = 0; e < n_expert; ++e) {
             on_cpu[e] = cnt[e] > 0 && cnt[e] <= t_cpu_max && !(xc_slots && xc_slot_of[il * n_expert + e] >= 0);
+            if (cnt[e] && !xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e];
+            off[e] = -1;
+        }
+        for (int pass = 0; pass < 2; ++pass)
+            for (int e = 0; e < n_expert; ++e) {
+                if (cnt[e] == 0 || on_cpu[e]) continue;
+                const bool hit = xc_slots && xc_slot_of[il * n_expert + e] >= 0;
+                if (hit == (pass == 0)) ord[n_ord++] = e;
+            }
+        int Pg = 0;                                           // pairs on the GPU, sorted in that order
+        for (int i = 0; i < n_ord; ++i) { off[ord[i]] = Pg; Pg += cnt[ord[i]]; }
+        int * h_tok = t_hctl; float * h_w = (float *) (t_hctl + t_pairs_cap);
+        miss.clear();
         {
             int fill[512];
             for (int e = 0; e < n_expert; ++e) fill[e] = off[e];
             for (int i = 0; i < Pn; ++i) {
-                const int p = fill[re[i]]++;
-                h_tok[p] = i / n_used; h_w[p] = rw[i]; h_tokpair[i] = p;
-                if (on_cpu[re[i]]) { miss.push_back({re[i], i / n_used, rw[i]}); h_tokpair[i] = -1; }
+                const int e = re[i];
+                if (on_cpu[e]) { miss.push_back({e, i / n_used, rw[i]}); continue; }
+                const int p = fill[e]++;
+                h_tok[p] = i / n_used; h_w[p] = rw[i];
             }
         }
         std::future<double> cpu_fut = std::async(std::launch::async, cpu_job_for(l, B));
-        CU(cudaMemcpy(t_dctl, t_hctl, (size_t) 3 * t_pairs_cap * sizeof(int), cudaMemcpyHostToDevice));
-        const int * d_tok = t_dctl, * d_tokpair = t_dctl + t_pairs_cap; const float * d_w = (const float *) (t_dctl + 2 * (size_t) t_pairs_cap);
+        CU(cudaMemcpy(t_dctl, h_tok, (size_t) Pg * sizeof(int), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(t_dctl + t_pairs_cap, h_w, (size_t) Pg * sizeof(float), cudaMemcpyHostToDevice));
+        const int * d_tok = t_dctl; const float * d_w = (const float *) (t_dctl + t_pairs_cap);
         prof("moe route");
 
-        // the latent of every pair as fp16
+        // one scale for the latents of the whole batch
         const float * lat = moe_logits + n_expert;
         CU(cudaMemsetAsync(g_amax, 0, sizeof(unsigned)));
         k_x_absmax<<<std::min<unsigned>(1024, nb((size_t) B * n_lat)), 256>>>(lat, ms, n_lat, B, g_amax);
-        k_gather_half<<<nb((size_t) Pn * n_lat), 256>>>(lat, ms, n_lat, d_tok, Pn, g_amax, t_xh, t_xinv);
+        CU(cudaMemsetAsync(lat_out, 0, (size_t) B * n_lat * sizeof(float)));
 
         const int nbm = nff * (n_lat / 32);
         const size_t wsz = (size_t) nff * n_lat;              // halves per matrix
         const size_t raw_up = t_raw / 2;
-        // plan the layer's waves: up to T_WAVE experts and t_wave_pairs pairs each
-        struct Seg { int first, n; };
-        struct Wave { Seg segs[T_WAVE]; int src[T_WAVE]; int n_seg = 0, pairs = 0; long job = -1; };
+        // plan the layer's waves: up to T_WAVE experts and t_wave_pairs pairs each, a contiguous
+        // range of the sorted pairs
+        struct Seg { int n; };
+        struct Wave { Seg segs[T_WAVE]; int src[T_WAVE]; int n_seg = 0, pairs = 0, first = 0; long job = -1; };
         std::vector<Wave> waves;
         std::vector<UpJob> jobs;
         uint64_t hits = 0;
-        // experts already in VRAM first: the GPU works on them while the first uploads arrive
-        int ord[512], n_ord = 0;
-        for (int pass = 0; pass < 2; ++pass)
-            for (int e = 0; e < n_expert; ++e) {
-                if (cnt[e] == 0 || on_cpu[e]) {
-                    if (pass == 0 && cnt[e] && !xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e];
-                    continue;
-                }
-                const bool hit = xc_slots && xc_slot_of[il * n_expert + e] >= 0;
-                if (hit == (pass == 0)) ord[n_ord++] = e;
-            }
         for (int oi = 0, done = 0; oi < n_ord;) {             // done: pairs of the expert already planned
             Wave w; UpJob j{l.up_exps, l.down_exps, 0, {}};
+            w.first = off[ord[oi]] + done;
             while (oi < n_ord && w.n_seg < T_WAVE && w.pairs < t_wave_pairs) {
                 const int e = ord[oi];
                 const int take = std::min(cnt[e] - done, t_wave_pairs - w.pairs);
                 const int slot = xc_slots ? xc_slot_of[il * n_expert + e] : -1;
                 if (slot >= 0) { w.src[w.n_seg] = slot; hits += take; }
                 else { w.src[w.n_seg] = -1 - j.n; j.e[j.n++] = e; }
-                w.segs[w.n_seg++] = {off[e] + done, take};
+                w.segs[w.n_seg++] = {take};
                 w.pairs += take; done += take;
-                if (done == cnt[e]) { if (!xc_count.empty()) xc_count[il * n_expert + e] += (float) cnt[e]; ++oi; done = 0; }
+                if (done == cnt[e]) { ++oi; done = 0; }
             }
             if (w.n_seg == 0) break;
             if (j.n) { w.job = (long) jobs.size(); jobs.push_back(j); tm.expert_uploads += j.n; }
@@ -1117,6 +1152,8 @@ struct Engine::Impl : Scratch {
         }
         t_cv.notify_all();
         for (const Wave & w : waves) {
+            // the latents of the wave's pairs as fp16 (also sets the scale the weights are matched to)
+            k_gather_half<<<nb((size_t) w.pairs * n_lat), 256>>>(lat, ms, n_lat, d_tok + w.first, w.pairs, g_amax, t_xh, t_xinv);
             const uint8_t * stage = t_stage_d[0];
             int ring = -1;
             if (w.job >= 0) {
@@ -1141,32 +1178,30 @@ struct Engine::Impl : Scratch {
             const double g1 = now_ms();
             int lo = 0;
             for (int i = 0; i < w.n_seg; ++i) {               // h = W_up x
-                const Seg & sg = w.segs[i];
-                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, nff, sg.n, n_lat, t_alpha + 2 * i, t_w + (size_t) 2 * i * wsz, CUDA_R_16F, n_lat,
-                             t_xh + (size_t) sg.first * n_lat, CUDA_R_16F, n_lat, g_zero, t_h + (size_t) lo * nff, CUDA_R_32F, nff,
+                const int n = w.segs[i].n;
+                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, nff, n, n_lat, t_alpha + 2 * i, t_w + (size_t) 2 * i * wsz, CUDA_R_16F, n_lat,
+                             t_xh + (size_t) lo * n_lat, CUDA_R_16F, n_lat, g_zero, t_h + (size_t) lo * nff, CUDA_R_32F, nff,
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                lo += sg.n;
+                lo += n;
             }
             k_act_half<<<nb((size_t) w.pairs * nff), 256>>>(t_h, (size_t) w.pairs * nff, clamp, t_hh);
             lo = 0;
             for (int i = 0; i < w.n_seg; ++i) {               // out = W_down act(h)
-                const Seg & sg = w.segs[i];
-                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, n_lat, sg.n, nff, t_alpha + 2 * i + 1, t_w + ((size_t) 2 * i + 1) * wsz, CUDA_R_16F, nff,
-                             t_hh + (size_t) lo * nff, CUDA_R_16F, nff, g_zero, t_o + (size_t) sg.first * n_lat, CUDA_R_32F, n_lat,
+                const int n = w.segs[i].n;
+                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, n_lat, n, nff, t_alpha + 2 * i + 1, t_w + ((size_t) 2 * i + 1) * wsz, CUDA_R_16F, nff,
+                             t_hh + (size_t) lo * nff, CUDA_R_16F, nff, g_zero, t_o + (size_t) lo * n_lat, CUDA_R_32F, n_lat,
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                lo += sg.n;
+                lo += n;
             }
+            k_exp_scatter<<<nb((size_t) w.pairs * n_lat), 256>>>(lat_out, t_o, d_tok + w.first, d_w + w.first, w.pairs, n_lat);
             tp_gemm_host += now_ms() - g1; tp_calls += 2 * w.n_seg;
             if (tprof) { cudaDeviceSynchronize(); tp_gemm += now_ms() - g1; }
         }
         tm.expert_calls += (uint64_t) Pn; tm.expert_hits += hits;
         tm.expert_ms += cpu_fut.get();
         CU(cudaMemcpy(d_miss, h_lat, (size_t) B * n_lat * sizeof(float), cudaMemcpyHostToDevice));
-        k_exp_combine<<<dim3(nb(n_lat), B), 256>>>(lat_out, d_miss, t_o, d_tokpair, n_used, n_lat, d_w);
+        k_add<<<nb((size_t) B * n_lat), 256>>>(lat_out, d_miss, B * n_lat);
         prof("moe gpu exp");
-        k_rms_norm<<<B, 256>>>(lat_out, l.routed_norm, lat_n, n_lat, rms_eps);
-        mm(l.latent_up, lat_n, n_lat, upd, E, B);
-        k_add<<<nb((size_t) B * E), 256>>>(upd, sh_o, B * E);
     }
 
     void moe_back(Layer & l, int B, double cpu_ms) {
@@ -1360,18 +1395,67 @@ struct Engine::Impl : Scratch {
 
     // One forward pass over B consecutive tokens (B <= Bmax).
     // logits_last: [V] for the last token; logits_all: [B][V]. Either may be null.
+    // A large batch: K sub-batches walk the layers one behind the other (so the recurrent state
+    // and the attention caches see the tokens in order) and share the expert pass of each layer.
+    void forward_wide(const int32_t * tokens, int N, float * logits_last, float * logits_all) {
+        if (n_pos + N > opt.n_ctx) throw std::runtime_error("context full");
+        if (N > w_cap) throw std::runtime_error("batch too large");
+        const double t_start = now_ms();
+        const double e0 = tm.expert_ms;
+        if (has_mtp && mtp_pos > n_pos && tokens[0] != mtp_ahead) mtp_pos = n_pos;
+        use(0);
+        const int K = (N + Bcap - 1) / Bcap, per = (N + K - 1) / K, base = n_pos;
+        auto sub = [&](int k) {                               // make sub-batch k the active one
+            streams = w_streams[k];
+            nB = std::min(per, N - k * per); pos0 = base + k * per;
+            return k * per;
+        };
+        for (int k = 0; k < K; ++k) { const int off = sub(k); embed(tokens + off, nB, pos0); }
+        if (profile) { cudaDeviceSynchronize(); prof_t = now_ms(); }
+        for (int il = 0; il < n_layer; ++il) {
+            Layer & l = layers[il];
+            for (int k = 0; k < K; ++k) {
+                const int off = sub(k);
+                layer_mixer(l);
+                if (l.n_ff_exp) moe_wide_front(l, off, nB);
+                else if (l.n_ff) layer_dense_ffn(l);
+            }
+            if (l.n_ff_exp) {
+                moe_wide_experts(l, N);
+                for (int k = 0; k < K; ++k) { const int off = sub(k); moe_wide_tail(l, off, nB); }
+            }
+        }
+        for (int k = 0; k < K; ++k) {                         // outputs, as if the sub-batches had run one by one
+            const int off = sub(k);
+            const bool last = k == K - 1;
+            hb_shift();
+            trunk_out(1);
+            head(nB, last ? logits_last : nullptr, logits_all, off);
+            hist.resize(n_pos);
+            hist.insert(hist.end(), tokens + off, tokens + off + nB);
+            n_pos += nB;
+            if (!last) mtp_catch_up();
+        }
+        streams = w_streams[0];
+        if (!logits_last && !logits_all) CU(cudaDeviceSynchronize());
+        const uint64_t before = tm.tokens;
+        tm.tokens += N;
+        if ((before >> 11) != (tm.tokens >> 11)) for (float & c : xc_count) c *= 0.5f;   // age the use counts
+        tm.dense_ms += (now_ms() - t_start) - (tm.expert_ms - e0);
+    }
     void forward(const int32_t * tokens, int B, float * logits_last, float * logits_all) {
         if (n_pos + B > opt.n_ctx) throw std::runtime_error("context full");
         const double t_start = now_ms();
         const double e0 = tm.expert_ms;
         xc_fill_budget = 16 * B; xc_swap_budget = 8 + B / 2;
         const bool turbo = turbo_min && B >= turbo_min && !dump;
+        if (turbo) { forward_wide(tokens, B, logits_last, logits_all); return; }
         const bool piped = !turbo && has_other && (B > Bset || (B >= 32 && !dump && !profile));
         // the MTP head ran ahead on a token that is not the one coming now: its position is redone
         if (has_mtp && mtp_pos > n_pos && tokens[0] != mtp_ahead) mtp_pos = n_pos;
         hb_shift();
         if (!piped) {
-            if (B > (turbo ? Bcap : Bset)) throw std::runtime_error("batch too large for one set");
+            if (B > Bset) throw std::runtime_error("batch too large for one set");
             use(0);
             embed(tokens, B, n_pos);
             if (dump) dumps.assign(n_layer, {});
@@ -1379,11 +1463,7 @@ struct Engine::Impl : Scratch {
             for (int il = 0; il < n_layer; ++il) {
                 Layer & l = layers[il];
                 layer_mixer(l);
-                if (l.n_ff_exp && turbo) {
-                    moe_turbo(l, B);
-                    prof("moe tail");
-                    write(l.hc_ffn_mix, l.hc_ffn_write, upd, B);
-                } else if (l.n_ff_exp) {
+                if (l.n_ff_exp) {
                     const auto job = moe_front(l, B);
                     layer_moe_finish(l, job());
                 } else if (l.n_ff) {
@@ -1442,7 +1522,10 @@ struct Engine::Impl : Scratch {
         const int small = has_other ? 2 * Bset : Bset;      // the pipelined batch
         for (int i = 0, B; i < n; i += B) {
             const int rem = n - i;
-            B = turbo_min && rem >= turbo_min ? std::min(Bmax, rem) : std::min(small, rem);
+            if (turbo_min && rem >= turbo_min) {
+                B = std::min(w_cap, rem);
+                if (rem - B > 0 && rem - B < turbo_min) B = rem - turbo_min;   // no small rest for the slow path
+            } else B = std::min(small, rem);
             const bool last = i + B == n;
             forward(tokens + i, B, last ? logits_last : nullptr, logits_all ? logits_all + (size_t) i * V : nullptr);
             if (B > 1) mtp_catch_up();     // prefill; single tokens are caught up by the next draft()

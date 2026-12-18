@@ -39,6 +39,7 @@ int main(int argc, char ** argv) {
         else if (a == "--spec") spec = true;
         else if (a == "--no-mtp") opt.mtp = false;
         else if (a == "--batch") opt.n_batch = atoi(next().c_str());
+        else if (a == "--wide") opt.n_wide = atoi(next().c_str());
         else if (a == "--bf16") opt.fp8 = false;
         else if (a == "--bf16-head") opt.fp8_head = false;
         else if (a == "--hot-file") opt.hot_file = next();
@@ -68,8 +69,9 @@ int main(int argc, char ** argv) {
         double t0 = now_ms();
         const size_t n_head_tok = dump_layers.empty() ? tokens.size() : tokens.size() - 1;
         std::vector<float> all;
-        for (size_t i = 0; i < n_head_tok; i += n_batch) {
-            const int n = (int) std::min<size_t>(n_batch, n_head_tok - i);
+        const size_t step = fl ? std::max<size_t>(n_batch, getenv("NC_DUMP_STEP") ? atoi(getenv("NC_DUMP_STEP")) : 0) : std::max<size_t>(1, n_head_tok);   // the engine splits a prompt itself
+        for (size_t i = 0; i < n_head_tok; i += step) {
+            const int n = (int) std::min<size_t>(step, n_head_tok - i);
             if (fl) all.resize((size_t) n * eng.n_vocab());
             eng.decode(tokens.data() + i, n, logits.data(), fl ? all.data() : nullptr);
             if (fl) fwrite(all.data(), sizeof(float), all.size(), fl);
@@ -91,6 +93,11 @@ int main(int argc, char ** argv) {
         }
         int best = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
         printf("argmax after prompt: %d (%.4f)\n", best, logits[best]);
+        if (getenv("NC_TOP2")) {
+            int second = best == 0 ? 1 : 0;
+            for (int i = 0; i < (int) logits.size(); ++i) if (i != best && logits[i] > logits[second]) second = i;
+            fprintf(stderr, "runner-up: %d (%.4f)\n", second, logits[second]);
+        }
         if (const char * fp = getenv("NC_FAKE_POS")) {
             // speed at a long context without reading one: jump, then time a prefill chunk
             eng.debug_jump(atoi(fp));

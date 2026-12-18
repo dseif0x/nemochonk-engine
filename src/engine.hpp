@@ -11,6 +11,7 @@ struct EngineOptions {
     int n_ctx = 8192;
     int n_threads = 8;             // CPU threads for expert misses (physical cores)
     int n_batch = 4096;            // tokens per forward pass during prefill: 1024 and more go through the large-batch path
+    int n_wide = 16384;            // tokens that share one expert pass per layer during prefill (sub-batches of n_batch)
     int expert_cache_mb = -1;      // VRAM for hot experts; -1: whatever is free, 0: off
     bool fp8 = true;               // dense weights as FP8 E4M3 blocks (the trained format) instead of BF16
     bool fp8_head = true;          // also the output head

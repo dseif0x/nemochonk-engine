@@ -904,6 +904,15 @@ __global__ void k_exp_combine(float * __restrict__ out, const float * __restrict
 // matrix products on the tensor cores.
 
 // out[p] = half(x[tok[p]] * s), s as in k_x_to_half; *xinv = 1 / s
+// out[tok[q]] += wgt[q] * parts[q] for the pairs of a wave. A token can be in the wave with
+// several experts, hence the atomic add.
+__global__ void k_exp_scatter(float * __restrict__ out, const float * __restrict__ parts, const int * __restrict__ tok,
+                              const float * __restrict__ wgt, int n_pairs, int n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) n_pairs * n) return;
+    const int q = (int) (i / n), j = (int) (i % n);
+    atomicAdd(&out[(size_t) tok[q] * n + j], wgt[q] * parts[i]);
+}
 __global__ void k_gather_half(const float * __restrict__ x, int xs, int cols, const int * __restrict__ tok, int n_pairs,
                               const unsigned * amax, __half * __restrict__ out, float * xinv) {
     const float m = __uint_as_float(*amax);
