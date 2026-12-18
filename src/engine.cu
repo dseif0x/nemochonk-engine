@@ -82,6 +82,7 @@ struct Engine::Impl {
 
     // device scratch, [B][dim]
     int Bmax = 1;
+    static constexpr int head_B = 8;
     float *streams, *cur, *routed, *upd, *big, *mixed, *gate, *alpha, *beta, *gout;
     float *aq, *akv, *att_logits, *att_out, *iq, *iqn, *iw, *iscore;
     int *att_idx, *att_m;
@@ -97,14 +98,17 @@ struct Engine::Impl {
     int xc_fill_budget = 0, xc_swap_budget = 0;
     // (expert, token) pairs of one MoE layer that run on the GPU
     int P = 0;                                 // max pairs = Bmax * n_used
-    int * h_ctl = nullptr;                     // pinned: slots[P] | xtok[P] | off[Bmax+1] | wgt[P] (float)
+    int * h_ctl = nullptr;                     // pinned: slots[P] | xtok[P] | tokpair[P] | gpair[P] | wgt[P] (float)
     int * d_ctl = nullptr;
     float *exp_h, *exp_o, *d_miss;
     // pinned host
     float *h_moe, *h_lat, *h_emb;
     std::vector<float> miss_h, miss_o;
     struct Miss { int e, t; float w; };
-    std::vector<Miss> miss;
+    std::vector<Miss> miss, hits;            // hits: e = cache slot
+    struct CpuGroup { int first, n; };
+    std::vector<CpuGroup> cpu_groups;
+    std::vector<int> tok_fill;
     std::vector<int> used_keys;
 
     int n_pos = 0;
@@ -317,11 +321,11 @@ struct Engine::Impl {
         moe_logits = dalloc<float>(B * (n_expert + n_lat));
         lat_out = dalloc<float>(B * n_lat); lat_n = dalloc<float>(B * n_lat); d_miss = dalloc<float>(B * n_lat);
         sh_h = dalloc<float>(B * 4096); sh_o = dalloc<float>(B * E);
-        logits_d = dalloc<float>(B * V); emb_d = dalloc<float>(B * E);
+        logits_d = dalloc<float>((size_t) head_B * V); emb_d = dalloc<float>(B * E);
         h_moe = pinned<float>(B * (n_expert + n_lat)); h_lat = pinned<float>(B * n_lat);
         h_emb = pinned<float>(B * E);
         P = Bmax * n_used;
-        h_ctl = pinned<int>(3 * P + Bmax + 1); d_ctl = dalloc<int>(3 * P + Bmax + 1);
+        h_ctl = pinned<int>(5 * (size_t) P); d_ctl = dalloc<int>(5 * (size_t) P);
         CU(cudaDeviceSynchronize());
         fprintf(stderr, "nemochonk: %d layers, %.2f GiB on the GPU, loaded in %.1f s\n",
                 n_layer, dev_bytes / 1073741824.0, (now_ms() - t0) / 1000.0);
@@ -541,9 +545,9 @@ struct Engine::Impl {
         // Hot experts run on the GPU from the cache, the rest on the CPU from the page cache.
         // (members, not thread_local: the pool's workers read them)
         miss.clear(); used_keys.clear();
-        int * c_slots = h_ctl, * c_xtok = h_ctl + P, * c_off = h_ctl + 2 * P;
-        float * c_wgt = (float *) (h_ctl + 2 * P + Bmax + 1);
-        int n_hit = 0;
+        int * c_slots = h_ctl, * c_xtok = h_ctl + P, * c_tokpair = h_ctl + 2 * P, * c_gpair = h_ctl + 3 * P;
+        float * c_wgt = (float *) (h_ctl + 4 * P);
+        hits.clear();
         for (int t = 0; t < B; ++t) {
             const float * lg = h_moe + (size_t) t * ms;
             float prob[512], sel[512];
@@ -557,50 +561,108 @@ struct Engine::Impl {
             float wsum = 0.0f;
             for (int i = 0; i < n_used; ++i) wsum += prob[order[i]];
             wsum = std::max(wsum, 6.103515625e-5f);
-            c_off[t] = n_hit;
             for (int i = 0; i < n_used; ++i) {
                 const int e = order[i];
                 const float w = prob[e] / wsum * w_scale;
                 const int key = il * n_expert + e;
                 used_keys.push_back(key);
                 const int slot = xc_slots ? xc_slot_of[key] : -1;
-                if (slot >= 0) { c_slots[n_hit] = slot; c_xtok[n_hit] = t; c_wgt[n_hit] = w; ++n_hit; }
+                if (slot >= 0) hits.push_back({slot, t, w});
                 else miss.push_back({e, t, w});
             }
         }
-        c_off[B] = n_hit;
-        CU(cudaMemcpy(d_ctl, h_ctl, (size_t) (3 * P + Bmax + 1) * sizeof(int), cudaMemcpyHostToDevice));
-        const int * d_slots = d_ctl, * d_xtok = d_ctl + P, * d_off = d_ctl + 2 * P;
-        const float * d_wgt = (const float *) (d_ctl + 2 * P + Bmax + 1);
-        if (n_hit) {
-            k_mxfp4_mv<<<n_hit * nff / 8, 256>>>(xc_pool, d_slots, xc_slot_bytes, 0, moe_logits + n_expert, d_xtok, ms,
-                                                 exp_h, nff, n_lat / 32, clamp, nullptr);
-            k_mxfp4_mv<<<n_hit * n_lat / 8, 256>>>(xc_pool, d_slots, xc_slot_bytes, xc_down_off, exp_h, nullptr, nff,
-                                                   exp_o, n_lat, nff / 32, 0.0f, d_wgt);
+        // GPU pairs, grouped by expert: runs of one slot are cut into groups of 8, 4, 2, 1
+        const int n_hit = (int) hits.size();
+        std::sort(hits.begin(), hits.end(), [](const Miss & a, const Miss & b) { return a.e != b.e ? a.e < b.e : a.t < b.t; });
+        std::fill(c_tokpair, c_tokpair + (size_t) B * n_used, -1);
+        tok_fill.assign(B, 0);
+        for (int i = 0; i < n_hit; ++i) {
+            c_slots[i] = hits[i].e; c_xtok[i] = hits[i].t; c_wgt[i] = hits[i].w;
+            c_tokpair[hits[i].t * n_used + tok_fill[hits[i].t]++] = i;
+        }
+        int g_off[4], g_cnt[4] = {0, 0, 0, 0};
+        static const int g_size[4] = {8, 4, 2, 1};
+        {
+            int fill = 0;
+            for (int c = 0; c < 4; ++c) {
+                g_off[c] = fill;
+                const int sz = g_size[c];
+                int i = 0;
+                while (i < n_hit) {                       // each run of one slot
+                    int j = i;
+                    while (j < n_hit && hits[j].e == hits[i].e) ++j;
+                    // the part of the run this class takes: after the larger classes took theirs
+                    int done = 0;
+                    for (int cc = 0; cc < c; ++cc) done += ((j - i - done) / g_size[cc]) * g_size[cc];
+                    const int take = ((j - i - done) / sz) * sz;
+                    for (int k = 0; k < take; ++k) c_gpair[fill++] = i + done + k;
+                    g_cnt[c] += take / sz;
+                    i = j;
+                }
+            }
+        }
+        prof("moe route");
+        CU(cudaMemcpy(d_ctl, h_ctl, (size_t) 5 * P * sizeof(int), cudaMemcpyHostToDevice));
+        const int * d_slots = d_ctl, * d_xtok = d_ctl + P, * d_tokpair = d_ctl + 2 * P, * d_gpair = d_ctl + 3 * P;
+        const float * d_wgt = (const float *) (d_ctl + 4 * P);
+        for (int pass = 0; pass < 2 && n_hit; ++pass) {
+            // pass 0: h = act(up x); pass 1: out = w * (down h)
+            const int rows = pass ? n_lat : nff, nblk = pass ? nff / 32 : n_lat / 32;
+            const size_t off = pass ? xc_down_off : 0;
+            const float * x = pass ? exp_h : moe_logits + n_expert;
+            const int * xi = pass ? nullptr : d_xtok;
+            const int xs = pass ? nff : ms;
+            float * y = pass ? exp_o : exp_h;
+            const float cl = pass ? 0.0f : clamp;
+            const float * wg = pass ? d_wgt : nullptr;
+            // rows per warp: 4 for the small groups, 2 for the large ones (register budget)
+            const int w4 = rows / 4 / 8, w2 = rows / 2 / 8;      // blocks per group
+            if (g_cnt[0]) k_mxfp4_mm<2, 8><<<g_cnt[0] * w2, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[0], x, xi, xs, y, rows, nblk, cl, wg);
+            if (g_cnt[1]) k_mxfp4_mm<4, 4><<<g_cnt[1] * w4, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[1], x, xi, xs, y, rows, nblk, cl, wg);
+            if (g_cnt[2]) k_mxfp4_mm<4, 2><<<g_cnt[2] * w4, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[2], x, xi, xs, y, rows, nblk, cl, wg);
+            if (g_cnt[3]) k_mxfp4_mm<4, 1><<<g_cnt[3] * w4, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[3], x, xi, xs, y, rows, nblk, cl, wg);
         }
         prof("moe gpu exp");
 
         memset(h_lat, 0, (size_t) B * n_lat * sizeof(float));
         const int n_miss = (int) miss.size();
         if (n_miss) {
-            // same expert next to each other (cache), rows split over the threads
+            // CPU pairs, grouped by expert, up to 8 tokens per group; rows split over the threads
             std::sort(miss.begin(), miss.end(), [](const Miss & a, const Miss & b) { return a.e != b.e ? a.e < b.e : a.t < b.t; });
             const size_t up_sz = (size_t) nff * (n_lat / 32) * 17;
             const size_t dn_sz = (size_t) n_lat * (nff / 32) * 17;
             miss_h.resize((size_t) n_miss * nff); miss_o.resize((size_t) n_miss * n_lat);
-            const int C = std::clamp(2 * pool.size() / n_miss, 1, 16);
-            pool.parallel_for(n_miss * C, [&](int i) {
-                const int j = i / C, c = i % C;
+            cpu_groups.clear();
+            for (int i = 0; i < n_miss;) {
+                int j = i;
+                while (j < n_miss && j - i < 8 && miss[j].e == miss[i].e) ++j;
+                cpu_groups.push_back({i, j - i});
+                i = j;
+            }
+            const int G = (int) cpu_groups.size();
+            const int C = std::clamp(2 * pool.size() / G, 1, 16);
+            pool.parallel_for(G * C, [&](int i) {
+                const auto & g = cpu_groups[i / C];
+                const int c = i % C;
                 const int r0 = (int) ((int64_t) nff * c / C), r1 = (int) ((int64_t) nff * (c + 1) / C);
-                float * h = miss_h.data() + (size_t) j * nff;
-                mxfp4_matvec(l.up_exps + miss[j].e * up_sz, r0, r1, n_lat / 32, h_moe + (size_t) miss[j].t * ms + n_expert, h);
-                relu_sqr_clamp(h + r0, r1 - r0, clamp);
+                const float * xs_[8]; float * ys_[8];
+                for (int k = 0; k < g.n; ++k) {
+                    xs_[k] = h_moe + (size_t) miss[g.first + k].t * ms + n_expert;
+                    ys_[k] = miss_h.data() + (size_t) (g.first + k) * nff;
+                }
+                mxfp4_matvec_multi(l.up_exps + miss[g.first].e * up_sz, r0, r1, n_lat / 32, xs_, g.n, ys_);
+                for (int k = 0; k < g.n; ++k) relu_sqr_clamp(ys_[k] + r0, r1 - r0, clamp);
             });
-            pool.parallel_for(n_miss * C, [&](int i) {
-                const int j = i / C, c = i % C;
+            pool.parallel_for(G * C, [&](int i) {
+                const auto & g = cpu_groups[i / C];
+                const int c = i % C;
                 const int r0 = (int) ((int64_t) n_lat * c / C), r1 = (int) ((int64_t) n_lat * (c + 1) / C);
-                mxfp4_matvec(l.down_exps + miss[j].e * dn_sz, r0, r1, nff / 32, miss_h.data() + (size_t) j * nff,
-                             miss_o.data() + (size_t) j * n_lat);
+                const float * xs_[8]; float * ys_[8];
+                for (int k = 0; k < g.n; ++k) {
+                    xs_[k] = miss_h.data() + (size_t) (g.first + k) * nff;
+                    ys_[k] = miss_o.data() + (size_t) (g.first + k) * n_lat;
+                }
+                mxfp4_matvec_multi(l.down_exps + miss[g.first].e * dn_sz, r0, r1, nff / 32, xs_, g.n, ys_);
             });
             for (int j = 0; j < n_miss; ++j) {
                 const float * o = miss_o.data() + (size_t) j * n_lat;
@@ -613,7 +675,7 @@ struct Engine::Impl {
         tm.expert_ms += now_ms() - t1;
         prof("moe cpu exp");
         CU(cudaMemcpy(d_miss, h_lat, (size_t) B * n_lat * sizeof(float), cudaMemcpyHostToDevice));
-        k_exp_combine<<<dim3(nb(n_lat), B), 256>>>(lat_out, d_miss, exp_o, d_off, n_lat);
+        k_exp_combine<<<dim3(nb(n_lat), B), 256>>>(lat_out, d_miss, exp_o, d_tokpair, n_used, n_lat);
         cache_maintain(used_keys);
 
         k_rms_norm<<<B, 256>>>(lat_out, l.routed_norm, lat_n, n_lat, rms_eps);
@@ -665,8 +727,11 @@ struct Engine::Impl {
         }
         if (logits_all) {
             read(hc_head_read, output_norm, cur, B);
-            mm(out_head, cur, E, logits_d, V, B);
-            CU(cudaMemcpy(logits_all, logits_d, (size_t) B * V * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < B; t += head_B) {       // the head a few tokens at a time: [head_B][V] scratch
+                const int nb_ = std::min(head_B, B - t);
+                mm(out_head, cur + (size_t) t * E, E, logits_d, V, nb_);
+                CU(cudaMemcpy(logits_all + (size_t) t * V, logits_d, (size_t) nb_ * V * sizeof(float), cudaMemcpyDeviceToHost));
+            }
             if (logits_last) memcpy(logits_last, logits_all + (size_t) (B - 1) * V, (size_t) V * sizeof(float));
         } else if (logits_last) {
             read(hc_head_read, output_norm, cur, B);

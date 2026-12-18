@@ -529,40 +529,85 @@ __device__ __forceinline__ float mxfp4_block_dot(const uint32_t * __restrict__ q
     return acc;
 }
 
-// y[i][r] = f(W[r] . x_i) for pair i = (expert in slots[i], input vector), one warp per row.
-// xi != nullptr: pair i reads x + xi[i] * xs (several pairs share a token's latent);
-// otherwise x + i * xs. clamp > 0: squared ReLU with the tanh clamp. wgt: scale by wgt[i].
-__global__ void k_mxfp4_mv(const uint8_t * __restrict__ pool, const int * __restrict__ slots, size_t slot_bytes,
-                           size_t mat_off, const float * __restrict__ x, const int * __restrict__ xi, int xs,
-                           float * __restrict__ y, int rows, int nblk, float clamp, const float * __restrict__ wgt) {
+// A pair is (expert slot, input vector). Pairs that share an expert are processed NT at a
+// time, so the expert's weights are read and decoded once per group (prefill).
+// gpair: [G][NT] pair ids of each group; all pairs of a group have the same slot.
+// y[p][r] = f(W[r] . x_p), one warp per (group, row). x_p = x + (xi ? xi[p] : p) * xs.
+// clamp > 0: squared ReLU with the tanh clamp. wgt: scale by wgt[p].
+template <int NR, int NT>
+__global__ void k_mxfp4_mm(const uint8_t * __restrict__ pool, const int * __restrict__ slots, size_t slot_bytes,
+                           size_t mat_off, const int * __restrict__ gpair, const float * __restrict__ x,
+                           const int * __restrict__ xi, int xs, float * __restrict__ y, int rows, int nblk,
+                           float clamp, const float * __restrict__ wgt) {
+    __shared__ float lut[16];   // nibble -> value
+    if (threadIdx.x < 16) lut[threadIdx.x] = mxfp4_val(threadIdx.x);
+    __syncthreads();
     const int lane = threadIdx.x & 31;
-    const int gr = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    const int i = gr / rows, r = gr - i * rows;
-    const uint8_t * mt = pool + (size_t) slots[i] * slot_bytes + mat_off;
-    const uint32_t * q = (const uint32_t *) mt + (size_t) r * nblk * 4;
-    const uint8_t * ex = mt + (size_t) rows * nblk * 16 + (size_t) r * nblk;
-    const float * xv = x + (size_t) (xi ? xi[i] : i) * xs;
-    float acc = 0.0f;
-    for (int b = lane; b < nblk; b += 32) acc += mxfp4_block_dot(q + b * 4, xv + b * 32) * e8m0_scale(ex[b]);
-    acc = warp_sum(acc);
-    if (lane == 0) {
-        if (clamp > 0.0f) {
-            acc = clamp * tanhf(acc / clamp);
-            acc = acc > 0.0f ? acc * acc : 0.0f;
+    const int rpg = rows / NR;                                    // warps per group (rows a multiple of NR)
+    const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int g = gw / rpg, r0 = (gw - g * rpg) * NR;
+    int p[NT];
+    const float * xv[NT];
+    float acc[NR][NT];
+    for (int j = 0; j < NT; ++j) {
+        p[j] = gpair[g * NT + j];
+        xv[j] = x + (size_t) (xi ? xi[p[j]] : p[j]) * xs;
+        for (int i = 0; i < NR; ++i) acc[i][j] = 0.0f;
+    }
+    const uint8_t * mt = pool + (size_t) slots[p[0]] * slot_bytes + mat_off;
+    const uint32_t * q = (const uint32_t *) mt + (size_t) r0 * nblk * 4;
+    const uint8_t * ex = mt + (size_t) rows * nblk * 16 + (size_t) r0 * nblk;
+    for (int b = lane; b < nblk; b += 32) {
+        float a[NR][NT];
+        for (int i = 0; i < NR; ++i) for (int j = 0; j < NT; ++j) a[i][j] = 0.0f;
+        for (int w = 0; w < 4; ++w) {
+            float lo_w[NR][4], hi_w[NR][4];
+            for (int i = 0; i < NR; ++i) {
+                const uint32_t v = q[((size_t) i * nblk + b) * 4 + w];
+                lo_w[i][0] = lut[v & 15u];         hi_w[i][0] = lut[(v >> 4) & 15u];
+                lo_w[i][1] = lut[(v >> 8) & 15u];  hi_w[i][1] = lut[(v >> 12) & 15u];
+                lo_w[i][2] = lut[(v >> 16) & 15u]; hi_w[i][2] = lut[(v >> 20) & 15u];
+                lo_w[i][3] = lut[(v >> 24) & 15u]; hi_w[i][3] = lut[v >> 28];
+            }
+            for (int j = 0; j < NT; ++j) {
+                const float4 lo = *(const float4 *) (xv[j] + b * 32 + 4 * w);
+                const float4 hi = *(const float4 *) (xv[j] + b * 32 + 4 * w + 16);
+                for (int i = 0; i < NR; ++i)
+                    a[i][j] += lo_w[i][0] * lo.x + hi_w[i][0] * hi.x + lo_w[i][1] * lo.y + hi_w[i][1] * hi.y +
+                               lo_w[i][2] * lo.z + hi_w[i][2] * hi.z + lo_w[i][3] * lo.w + hi_w[i][3] * hi.w;
+            }
         }
-        if (wgt) acc *= wgt[i];
-        y[(size_t) i * rows + r] = acc;
+        for (int i = 0; i < NR; ++i) {
+            const float sc = e8m0_scale(ex[(size_t) i * nblk + b]);
+            for (int j = 0; j < NT; ++j) acc[i][j] += a[i][j] * sc;
+        }
+    }
+    for (int i = 0; i < NR; ++i) {
+        for (int j = 0; j < NT; ++j) {
+            float v = warp_sum(acc[i][j]);
+            if (lane == 0) {
+                if (clamp > 0.0f) {
+                    v = clamp * tanhf(v / clamp);
+                    v = v > 0.0f ? v * v : 0.0f;
+                }
+                if (wgt) v *= wgt[p[j]];
+                y[(size_t) p[j] * rows + r0 + i] = v;
+            }
+        }
     }
 }
 
-// out[t][j] = base[t][j] + sum of parts[i][j] over the pairs i in [off[t], off[t+1])
+// out[t][j] = base[t][j] + sum of parts[p][j] over the token's pairs p = tokpair[t][0..n_used) (-1: none)
 __global__ void k_exp_combine(float * __restrict__ out, const float * __restrict__ base,
-                              const float * __restrict__ parts, const int * __restrict__ off, int n) {
+                              const float * __restrict__ parts, const int * __restrict__ tokpair, int n_used, int n) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= n) return;
     float v = base[(size_t) t * n + j];
-    for (int i = off[t]; i < off[t + 1]; ++i) v += parts[(size_t) i * n + j];
+    for (int i = 0; i < n_used; ++i) {
+        const int p = tokpair[t * n_used + i];
+        if (p >= 0) v += parts[(size_t) p * n + j];
+    }
     out[(size_t) t * n + j] = v;
 }
 

@@ -42,6 +42,48 @@ void mxfp4_matvec(const uint8_t * W, int r0, int r1, int nblk, const float * x, 
     }
 }
 
+namespace {
+
+template <int T>
+void matvec_multi_t(const uint8_t * W, int r0, int r1, int nblk, const float * const * x, float * const * y) {
+    const __m128i lut  = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t * p = W + (size_t) r * nblk * 17;
+        __m512 acc0[T], acc1[T];
+        for (int j = 0; j < T; ++j) { acc0[j] = _mm512_setzero_ps(); acc1[j] = _mm512_setzero_ps(); }
+        for (int b = 0; b < nblk; ++b, p += 17) {
+            const __m128i qs = _mm_loadu_si128((const __m128i *) (p + 1));
+            const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(qs, mask));
+            const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qs, 4), mask));
+            const __m512  d  = _mm512_set1_ps(e8m0_half(p[0]));
+            const __m512  wl = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo)), d);
+            const __m512  wh = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi)), d);
+            for (int j = 0; j < T; ++j) {
+                acc0[j] = _mm512_fmadd_ps(wl, _mm512_loadu_ps(x[j] + b * 32), acc0[j]);
+                acc1[j] = _mm512_fmadd_ps(wh, _mm512_loadu_ps(x[j] + b * 32 + 16), acc1[j]);
+            }
+        }
+        for (int j = 0; j < T; ++j) y[j][r] = _mm512_reduce_add_ps(_mm512_add_ps(acc0[j], acc1[j]));
+    }
+}
+
+} // namespace
+
+void mxfp4_matvec_multi(const uint8_t * W, int r0, int r1, int nblk, const float * const * x, int n, float * const * y) {
+    switch (n) {
+        case 1: mxfp4_matvec(W, r0, r1, nblk, x[0], y[0]); break;
+        case 2: matvec_multi_t<2>(W, r0, r1, nblk, x, y); break;
+        case 3: matvec_multi_t<3>(W, r0, r1, nblk, x, y); break;
+        case 4: matvec_multi_t<4>(W, r0, r1, nblk, x, y); break;
+        case 5: matvec_multi_t<5>(W, r0, r1, nblk, x, y); break;
+        case 6: matvec_multi_t<6>(W, r0, r1, nblk, x, y); break;
+        case 7: matvec_multi_t<7>(W, r0, r1, nblk, x, y); break;
+        case 8: matvec_multi_t<8>(W, r0, r1, nblk, x, y); break;
+        default: break;
+    }
+}
+
 void relu_sqr_clamp(float * h, int n, float c) {
     for (int i = 0; i < n; ++i) {
         float v = h[i];

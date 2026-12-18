@@ -12,6 +12,10 @@ namespace nc {
 // nblk blocks of 32 weights per row), computed directly on the 4-bit blocks (AVX-512).
 void mxfp4_matvec(const uint8_t * W, int r0, int r1, int nblk, const float * x, float * y);
 
+// The same for n <= 8 input vectors at once: y[j][r] = W[r] . x[j]. The weights are
+// read and decoded once (prefill: several tokens routed to one expert).
+void mxfp4_matvec_multi(const uint8_t * W, int r0, int r1, int nblk, const float * const * x, int n, float * const * y);
+
 // Squared ReLU with the tanh clamp, in place: relu(c*tanh(h/c))^2
 void relu_sqr_clamp(float * h, int n, float clamp);
 
