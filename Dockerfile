@@ -17,7 +17,6 @@ FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 curl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/build/nc-server /src/build/nc-run /src/build/nc-tokenize /usr/local/bin/
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
-USER 1000:1000
 EXPOSE 8080
 ENTRYPOINT ["nc-server"]
 CMD ["--host", "0.0.0.0", "--port", "8080"]

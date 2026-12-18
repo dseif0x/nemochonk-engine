@@ -101,8 +101,8 @@ docker run --gpus all -p 8080:8080 -v /models:/models -v nc-state:/state \
     --host 0.0.0.0 --port 8080 --hot-file /state/hot.bin
 ```
 
-The container runs as UID 1000; the model file must be readable and the
-directory of the hot file writable for it.
+If the hot file's directory is read-only, the file is still used for
+preloading; it is just not updated at exit.
 
 ## Server
 
