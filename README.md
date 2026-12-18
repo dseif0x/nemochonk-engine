@@ -32,7 +32,7 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB RAM, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, chat session through the server with `--ctx 262144` (12 turns: English, German, code, a 9K-token document; general hot list) | 55 to 64 tok/s with speculation (60 on average), 54 to 57 without | 20.5 tok/s |
+| Generation, chat session through the server with `--ctx 262144` (12 turns: English, German, code, a 9K-token document; general hot list) | 56 to 67 tok/s with speculation (62 on average), 54 to 57 without | 20.5 tok/s |
 | Generation right after a 16K-token prompt | 53 tok/s without speculation | 1.3 tok/s at 26K |
 | Prefill, 4,096-token prompt | 1,400 tok/s | 294 tok/s |
 | Prefill, 16K-token prompt | 2,070 tok/s | |
@@ -119,6 +119,14 @@ stream (about 5 per token), and are used from the next token on. A prompt counts
 like 256 tokens of fresh use. `tools/cache_sim.py` replays a trace recorded with
 `NC_TRACE=file` against such policies; the one in the engine was picked there
 (66 % in the simulation, 58 to 75 % measured).
+
+The guess itself is cheap to make: the MTP layer's output only has to name a
+likely token, so it is not multiplied with the whole output matrix (805 MB,
+1.75 ms) but with the rows of 32,768 tokens: those the trunk gave the highest
+probability lately (a running mean over its own outputs, renewed every 32
+tokens) and those in the recent context. The share of accepted guesses stays the
+same (72 % against 71 % on two texts) and generation with speculation gets 7 %
+faster. `NC_DRAFT_N=0` uses the full matrix.
 
 Speculative decoding: the model ships a small extra layer (MTP, `blk.40`) that
 predicts the token after next from the trunk's last state. The engine lets it

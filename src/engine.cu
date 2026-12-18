@@ -174,7 +174,37 @@ struct Engine::Impl : Scratch {
     int hb_first = -1;
     float * ck_h = nullptr;                    // the row of the checkpoint position - 1
     int mtp_pos = 0;                           // positions the MTP head has consumed
-    int draft_v = 0;                           // rows of the output matrix a draft looks at (NC_DRAFT_V)
+    // A draft only needs a likely token, not the whole vocabulary: the head's rows of the
+    // tokens that were probable lately (a running mean of the trunk's own probabilities) are
+    // kept as a small matrix, and the draft reads that instead of all 805 MB.
+    int draft_n = 0;                           // tokens on the short list (NC_DRAFT_N, 0: the full head)
+    Mat head_s;                                // their rows of the output matrix
+    float * h_ema = nullptr;                   // [V] running mean of the probabilities
+    int * d_sl = nullptr;
+    std::vector<int> sl_ids;                   // row of head_s -> token
+    std::vector<float> sl_host;
+    bool sl_ready = false;
+    int sl_seen = 0, sl_since = 0;             // rows of logits in the mean; since the list was made
+    float sl_decay = getenv("NC_DRAFT_DECAY") ? (float) atof(getenv("NC_DRAFT_DECAY")) : 0.99f;
+    void sl_add(const float * logits_rows, int n) {
+        if (!draft_n) return;
+        for (int r = 0; r < n; ++r) k_softmax_ema<<<1, 1024>>>(logits_rows + (size_t) r * V, h_ema, V, sl_decay);
+        sl_seen += n; sl_since += n;
+    }
+    void sl_refresh() {
+        sl_host.resize(V); sl_ids.resize(V);
+        CU(cudaMemcpy(sl_host.data(), h_ema, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost));
+        // the tokens of the recent context are always on it (names, identifiers: typical guesses)
+        for (size_t i = hist.size() > 8192 ? hist.size() - 8192 : 0; i < hist.size(); ++i)
+            if (hist[i] >= 0 && hist[i] < V) sl_host[hist[i]] = 2.0f + sl_host[hist[i]];
+        std::iota(sl_ids.begin(), sl_ids.end(), 0);
+        std::nth_element(sl_ids.begin(), sl_ids.begin() + draft_n, sl_ids.end(), [&](int a, int b) { return sl_host[a] > sl_host[b]; });
+        sl_ids.resize(draft_n);
+        std::sort(sl_ids.begin(), sl_ids.end());
+        CU(cudaMemcpy(d_sl, sl_ids.data(), (size_t) draft_n * sizeof(int), cudaMemcpyHostToDevice));
+        k_gather_rows<<<draft_n, 256>>>((const uint8_t *) out_head.p, out_head.ex, d_sl, (uint8_t *) head_s.p, head_s.ex, E);
+        sl_ready = true; sl_since = 0;
+    }
     int32_t mtp_ahead = -1;                    // the token it consumed at n_pos, ahead of the trunk
     bool spec_pipe = getenv("NC_SPEC_PIPE") && atoi(getenv("NC_SPEC_PIPE"));   // experiment: slower, each half reads the dense weights
     bool moe_early = !getenv("NC_MOE_EARLY") || atoi(getenv("NC_MOE_EARLY"));   // CPU experts overlap the layer's mixer
@@ -337,7 +367,6 @@ struct Engine::Impl : Scratch {
         const std::string a = "nemochonk.";
         E = (int) gg.u(a + "embedding_length");
         V = (int) gg.u(a + "vocab_size");
-        draft_v = std::clamp(getenv("NC_DRAFT_V") ? atoi(getenv("NC_DRAFT_V")) : V, 1024, V);
         S = (int) gg.u(a + "hyper_connection.count");
         const int n_all = (int) gg.u(a + "block_count");
         n_layer = n_all - (int) gg.u(a + "nextn_predict_layers");
@@ -501,6 +530,12 @@ struct Engine::Impl : Scratch {
             CU(cudaFree(tx)); CU(cudaFree(ty));
         }
         logits_d = dalloc<float>((size_t) head_B * V);
+        draft_n = has_mtp && out_head.type == T_FP8 ? std::clamp(getenv("NC_DRAFT_N") ? atoi(getenv("NC_DRAFT_N")) : 32768, 0, V / 2) : 0;
+        if (draft_n) {
+            head_s = out_head; head_s.rows = draft_n;
+            head_s.p = dalloc<uint8_t>((size_t) draft_n * E); head_s.ex = dalloc<uint8_t>((size_t) draft_n * E / 32);
+            h_ema = dalloc<float>(V); d_sl = dalloc<int>(draft_n);
+        }
         hbuf = dalloc<float>((size_t) (Bmax + 2) * E);
         ck_h = dalloc<float>(E);
         CU(cudaDeviceSynchronize());
@@ -1747,11 +1782,8 @@ struct Engine::Impl : Scratch {
             if (logits && i + B == n) {
                 k_add<<<nb(E), 256>>>(res + (size_t) (B - 1) * E, upd + (size_t) (B - 1) * E, E);
                 k_rms_norm<<<1, 1024>>>(res + (size_t) (B - 1) * E, l.shared_head_norm, cur, E, rms_eps);
-                // a guess only needs the likely tokens: the head's first rows (the tokenizer's
-                // earliest merges, the frequent tokens)
-                Mat hd = out_head; hd.rows = draft_v;
-                mm(hd, cur, E, logits_d, V, 1);
-                CU(cudaMemcpy(logits, logits_d, (size_t) draft_v * sizeof(float), cudaMemcpyDeviceToHost));
+                mm(sl_ready ? head_s : out_head, cur, E, logits_d, V, 1);
+                CU(cudaMemcpy(logits, logits_d, (size_t) (sl_ready ? draft_n : V) * sizeof(float), cudaMemcpyDeviceToHost));
             }
         }
         prof("mtp");
@@ -1772,9 +1804,11 @@ struct Engine::Impl : Scratch {
         mtp_toks.assign(hist.begin() + mtp_pos, hist.begin() + n_pos);
         mtp_toks.push_back(next);
         mtp_logits.resize(V);
+        if (draft_n && sl_seen >= 16 && (!sl_ready || sl_since >= 32)) sl_refresh();
         mtp_run(mtp_toks.data(), (int) mtp_toks.size(), mtp_logits.data());
         mtp_ahead = next;
-        return (int32_t) (std::max_element(mtp_logits.begin(), mtp_logits.begin() + draft_v) - mtp_logits.begin());
+        const int best = (int) (std::max_element(mtp_logits.begin(), mtp_logits.begin() + (sl_ready ? draft_n : V)) - mtp_logits.begin());
+        return sl_ready ? sl_ids[best] : best;
     }
     void decode_spec(int32_t next, int32_t guess, float * l_next, float * l_guess) {
         const int32_t pair[2] = {next, guess};
@@ -1812,11 +1846,13 @@ struct Engine::Impl : Scratch {
             for (int t = 0; t < B; t += head_B) {       // the head a few tokens at a time: [head_B][V] scratch
                 const int nb_ = std::min(head_B, B - t);
                 mm(out_head, cur + (size_t) t * E, E, logits_d, V, nb_);
+                if (B <= 2) sl_add(logits_d, nb_);
                 CU(cudaMemcpy(logits_all + (size_t) (all_off + t) * V, logits_d, (size_t) nb_ * V * sizeof(float), cudaMemcpyDeviceToHost));
             }
             if (logits_last) memcpy(logits_last, logits_all + (size_t) (all_off + B - 1) * V, (size_t) V * sizeof(float));
         } else if (logits_last) {
             mm(out_head, cur + (size_t) (B - 1) * E, E, logits_d, V, 1);
+            sl_add(logits_d, 1);
             prof("head");
             CU(cudaMemcpy(logits_last, logits_d, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost));
         }

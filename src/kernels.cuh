@@ -233,6 +233,35 @@ __global__ void k_mm_fp8(const uint8_t * __restrict__ W, const uint8_t * __restr
     }
 }
 
+// The probabilities of one row of logits, added to a running mean: ema = decay * ema + softmax.
+// One block of 1024 threads.
+__global__ void k_softmax_ema(const float * __restrict__ logits, float * __restrict__ ema, int n, float decay) {
+    __shared__ float red[1024];
+    const int tid = threadIdx.x;
+    float m = -3.0e38f;
+    for (int i = tid; i < n; i += 1024) m = fmaxf(m, logits[i]);
+    red[tid] = m; __syncthreads();
+    for (int s = 512; s > 0; s >>= 1) { if (tid < s) red[tid] = fmaxf(red[tid], red[tid + s]); __syncthreads(); }
+    m = red[0]; __syncthreads();
+    float sum = 0.0f;
+    for (int i = tid; i < n; i += 1024) sum += __expf(logits[i] - m);
+    red[tid] = sum; __syncthreads();
+    for (int s = 512; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; __syncthreads(); }
+    const float inv = 1.0f / red[0];
+    for (int i = tid; i < n; i += 1024) ema[i] = decay * ema[i] + __expf(logits[i] - m) * inv;
+}
+
+// Rows idx[0..n) of an FP8 matrix, copied into a smaller one. Grid: n blocks.
+__global__ void k_gather_rows(const uint8_t * __restrict__ W, const uint8_t * __restrict__ ex, const int * __restrict__ idx,
+                              uint8_t * __restrict__ Wd, uint8_t * __restrict__ exd, int cols) {
+    const int row = blockIdx.x, src = idx[row];
+    const uint32_t * s = (const uint32_t *) (W + (size_t) src * cols);
+    uint32_t * d = (uint32_t *) (Wd + (size_t) row * cols);
+    for (int i = threadIdx.x; i < cols / 4; i += blockDim.x) d[i] = s[i];
+    const int nblk = cols >> 5;
+    for (int i = threadIdx.x; i < nblk; i += blockDim.x) exd[(size_t) row * nblk + i] = ex[(size_t) src * nblk + i];
+}
+
 // ---------------------------------------------------------------- streams
 // streams: [B][E][S] (stream index fastest). out[t] = rms_norm(sum_j w[j]*streams[t][.][j]) * nw
 // One block per token.
