@@ -243,6 +243,10 @@ struct Engine::Impl : Scratch {
     bool wait_stats = getenv("NC_WAIT_STATS") != nullptr;
     double ws_wait[64] = {}, ws_job[64] = {}, ws_miss[64] = {};
     long ws_n = 0; int ws_last_miss = 0;
+    double ws_started = 0, ws_lat[64] = {}, ws_gpu[64] = {};
+    enum { TL_ROUTE, TL_WINDOW, TL_WAIT, TL_TAIL, TL_OTHER, TL_HEAD, TL_BETWEEN, TL_N };
+    double tl_acc[TL_N] = {}, tl_end = 0; long tl_n = 0, tl_tok = 0;
+    double tl_draft1 = 0, tl_draft2 = 0, tl_cache = 0;
     void prof(const char * name) {
         if (!profile) return;
         cudaDeviceSynchronize();
@@ -286,13 +290,19 @@ struct Engine::Impl : Scratch {
         if (wait_stats && ws_n) {
             int n_moe = 0; for (int il = 0; il < n_layer; ++il) n_moe += layers[il].n_ff_exp != 0;
             const double passes = (double) ws_n / std::max(1, n_moe);
-            double tw = 0, tj = 0;
-            fprintf(stderr, "per pass (%.0f passes): layer, CPU expert calls, CPU job ms, wait ms\n", passes);
+            double tw = 0, tj = 0, tl = 0, tg = 0;
+            fprintf(stderr, "per pass (%.0f passes): layer, CPU expert calls, CPU job ms, wait ms, ms until the job starts, ms the GPU has work\n", passes);
             for (int il = 0; il < n_layer; ++il) if (layers[il].n_ff_exp) {
-                fprintf(stderr, "  L%02d %s %5.1f %6.3f %6.3f\n", il, layers[il].recr ? "gdp " : "attn", ws_miss[il] / passes, ws_job[il] / passes, ws_wait[il] / passes);
-                tw += ws_wait[il]; tj += ws_job[il];
+                fprintf(stderr, "  L%02d %s %5.1f %6.3f %6.3f %6.3f %6.3f\n", il, layers[il].recr ? "gdp " : "attn", ws_miss[il] / passes, ws_job[il] / passes, ws_wait[il] / passes, ws_lat[il] / passes, ws_gpu[il] / passes);
+                tw += ws_wait[il]; tj += ws_job[il]; tl += ws_lat[il]; tg += ws_gpu[il];
             }
-            fprintf(stderr, "  total: job %.2f ms, wait %.2f ms per pass\n", tj / passes, tw / passes);
+            static const char * tn[TL_N] = {"MoE layers: reads, router, routing on the host", "MoE layers: mixer, shared and GPU experts", "MoE layers: waiting for CPU experts",
+                                            "MoE layers: combine, latent up, write", "layers without experts", "trunk output and head", "between passes (draft, sampling, cache)"};
+            double tsum = 0; for (double v : tl_acc) tsum += v;
+            fprintf(stderr, "timeline of a pass (%ld passes, %.2f tokens each, %.2f ms):\n", tl_n, (double) tl_tok / tl_n, tsum / tl_n);
+            for (int k = 0; k < TL_N; ++k) fprintf(stderr, "  %-48s %6.2f ms  %4.1f %%\n", tn[k], tl_acc[k] / tl_n, 100 * tl_acc[k] / tsum);
+            fprintf(stderr, "  of the time between passes: first guess %.2f ms, second guess %.2f ms, cache upkeep %.2f ms\n", tl_draft1 / tl_n, tl_draft2 / tl_n, tl_cache / tl_n);
+            fprintf(stderr, "  total: job %.2f ms, wait %.2f ms, start delay %.2f ms, GPU window %.2f ms per pass\n", tj / passes, tw / passes, tl / passes, tg / passes);
         }
         if (!getenv("NC_EXPERT_STATS") || xc_count.empty()) return;
         std::vector<float> u(xc_count);
@@ -1427,13 +1437,17 @@ struct Engine::Impl : Scratch {
         ThreadPool * tp = &pool;
         const int nl = n_lat, ne = n_expert;
         const float cl = clamp;
+        double * started = &ws_started;
         return [=]() -> double {
             const double t0 = now_ms();
+            *started = t0;
             memset(hl, 0, (size_t) B * nl * sizeof(float));
             if (n_miss == 0) return 0.0;
             const size_t up_sz = (size_t) nff * (nl / 32) * 17;
             const size_t dn_sz = (size_t) nl * (nff / 32) * 17;
-            const int C = std::clamp(2 * tp->size() / G, 1, 16);     // rows split over the threads
+            // rows split over the threads; at least 8 pieces per expert, so that no thread is left with a
+            // whole expert while the others have run out of work
+            const int C = std::clamp(2 * tp->size() / G, 8, 16);
             tp->parallel_for(G * C, [&](int i) {
                 const CpuGroup & g = gv[i / C];
                 const int c = i % C;
@@ -1448,7 +1462,7 @@ struct Engine::Impl : Scratch {
             });
             if (sparse) {
                 // by columns: the columns are split over the threads, each with its own sums
-                const int CS = std::clamp(2 * tp->size() / G, 1, 8);
+                const int CS = std::clamp(2 * tp->size() / G, 4, 8);
                 const int per = (nff / 32 + CS - 1) / CS * 32;
                 tp->parallel_for(G * CS, [&](int i) {
                     const CpuGroup & g = gv[i / CS];
@@ -1901,8 +1915,10 @@ struct Engine::Impl : Scratch {
         Layer & l = layers[n_layer];
         use(0);
         const int cap = logits ? Bset : set_cap;       // a draft is a few tokens; catching up takes what the set holds
-        for (int i = 0; i < n; i += cap) {
-            const int B = std::min(cap, n - i);
+        for (int i = 0; i < n;) {
+            // the token the guess is made for goes alone: only it needs the experts
+            const int B = logits && i < n - 1 ? std::min(cap, n - 1 - i) : std::min(cap, n - i);
+            const bool last = logits && i + B == n;
             const int p0 = mtp_pos;
             const int hr = p0 - 1 - hb_first;
             if (hr < 0 || hr + B > Bmax + 2) throw std::runtime_error("MTP: output states not available");
@@ -1911,19 +1927,25 @@ struct Engine::Impl : Scratch {
             k_rms_norm_s<<<B, 1024>>>(emb_d, E, l.enorm, big, 2 * E, E, rms_eps);
             k_rms_norm_s<<<B, 1024>>>(hbuf + (size_t) hr * E, E, l.hnorm, big + E, 2 * E, E, rms_eps);
             mm(l.eh_proj, big, 2 * E, x0, E, B);
+            // Catching up only has to bring the layer's attention cache up to date; the experts
+            // matter for the logits of the last token alone. They take their input from before the
+            // attention, so the CPU's part runs while the GPU does the attention and the shared expert.
+            std::future<double> fut;
+            if (last) {
+                k_rms_norm<<<B, 1024>>>(x0, l.pre_exp_norm, routed, E, rms_eps);
+                fut = std::async(std::launch::async, moe_front(l, B, false));
+            }
             k_rms_norm<<<B, 1024>>>(x0, l.attn_norm, cur, E, rms_eps);
             attention(l, B);
             k_sum<<<nb((size_t) B * E), 256>>>(res, x0, upd, B * E);
-            k_rms_norm<<<B, 1024>>>(res, l.ffn_norm, cur, E, rms_eps);
-            k_rms_norm<<<B, 1024>>>(x0, l.pre_exp_norm, routed, E, rms_eps);
-            // Catching up only has to bring the layer's attention cache up to date; the experts
-            // matter for the logits of the last token alone.
-            if (logits && i + B == n) {
-                const auto job = moe_front(l, B);
-                moe_back(l, B, job());
+            if (last) {
+                k_rms_norm<<<B, 1024>>>(res, l.ffn_norm, cur, E, rms_eps);
+                moe_shared(l, B);
+                moe_back(l, B, fut.get());
             }
             mtp_pos += B;
-            if (logits && i + B == n) {
+            i += B;
+            if (last) {
                 k_add<<<nb(E), 256>>>(res + (size_t) (B - 1) * E, upd + (size_t) (B - 1) * E, E);
                 k_rms_norm<<<1, 1024>>>(res + (size_t) (B - 1) * E, l.shared_head_norm, cur, E, rms_eps);
                 mm(sl_ready ? head_s : out_head, cur, E, logits_d, V, 1);
@@ -1939,6 +1961,13 @@ struct Engine::Impl : Scratch {
         if (mtp_pos < n_pos) mtp_run(hist.data() + mtp_pos, n_pos - mtp_pos, nullptr);
     }
 
+    // the probability of the largest of n logits (those more than 20 below it do not count)
+    static float top_prob(const float * lg, int n, int best) {
+        const float cut = lg[best] - 20.0f;
+        float sum = 0.0f;
+        for (int i = 0; i < n; ++i) if (lg[i] > cut) sum += expf(lg[i] - lg[best]);
+        return 1.0f / sum;
+    }
     int32_t draft(int32_t next) {
         if (!has_mtp) throw std::runtime_error("no MTP head");
         if (mtp_pos > n_pos) mtp_pos = n_pos;
@@ -1953,9 +1982,7 @@ struct Engine::Impl : Scratch {
         mtp_ahead = next;
         const int nl = sl_ready ? draft_n : V;
         const int best = (int) (std::max_element(mtp_logits.begin(), mtp_logits.begin() + nl) - mtp_logits.begin());
-        double sum = 0.0;                      // the guess's probability among the tokens looked at
-        for (int i = 0; i < nl; ++i) sum += std::exp((double) (mtp_logits[i] - mtp_logits[best]));
-        draft_p = (float) (1.0 / sum);
+        draft_p = top_prob(mtp_logits.data(), nl, best);
         return sl_ready ? sl_ids[best] : best;
     }
     // A second guess, for the token after `guess`: the head runs once more on its own output
@@ -1974,22 +2001,21 @@ struct Engine::Impl : Scratch {
         k_rms_norm_s<<<1, 1024>>>(emb_d, E, l.enorm, big, 2 * E, E, rms_eps);
         k_rms_norm_s<<<1, 1024>>>(mtp_h, E, l.hnorm, big + E, 2 * E, E, rms_eps);
         mm(l.eh_proj, big, 2 * E, x0, E, 1);
+        k_rms_norm<<<1, 1024>>>(x0, l.pre_exp_norm, routed, E, rms_eps);
+        std::future<double> fut = std::async(std::launch::async, moe_front(l, 1, false));   // as in mtp_run
         k_rms_norm<<<1, 1024>>>(x0, l.attn_norm, cur, E, rms_eps);
         attention(l, 1);
         k_sum<<<nb((size_t) E), 256>>>(res, x0, upd, E);
         k_rms_norm<<<1, 1024>>>(res, l.ffn_norm, cur, E, rms_eps);
-        k_rms_norm<<<1, 1024>>>(x0, l.pre_exp_norm, routed, E, rms_eps);
-        const auto job = moe_front(l, 1);
-        moe_back(l, 1, job());
+        moe_shared(l, 1);
+        moe_back(l, 1, fut.get());
         k_add<<<nb(E), 256>>>(res, upd, E);
         k_rms_norm<<<1, 1024>>>(res, l.shared_head_norm, cur, E, rms_eps);
         mm(sl_ready ? head_s : out_head, cur, E, logits_d, V, 1);
         const int nl = sl_ready ? draft_n : V;
         CU(cudaMemcpy(mtp_logits.data(), logits_d, (size_t) nl * sizeof(float), cudaMemcpyDeviceToHost));
         const int best = (int) (std::max_element(mtp_logits.begin(), mtp_logits.begin() + nl) - mtp_logits.begin());
-        double sum = 0.0;
-        for (int i = 0; i < nl; ++i) sum += std::exp((double) (mtp_logits[i] - mtp_logits[best]));
-        draft_p = (float) (1.0 / sum);
+        draft_p = top_prob(mtp_logits.data(), nl, best);
         prof("mtp");
         return sl_ready ? sl_ids[best] : best;
     }
@@ -2004,10 +2030,14 @@ struct Engine::Impl : Scratch {
     // what goes along with `next`: 0, 1 or 2 guesses, by how sure the head is
     int draft_plan(int32_t next, int32_t * guesses) {
         if (n_pos + 2 > opt.n_ctx) return 0;
+        const double t0 = now_ms();
         guesses[0] = draft(next);
+        const double t1 = now_ms();
+        tl_draft1 += t1 - t0;
         if (draft_p < spec_min) return 0;
         if (draft_p >= spec_chain1 && SPEC_MAX >= 2) {
             const int32_t g2 = draft_more(guesses[0]);
+            tl_draft2 += now_ms() - t1;
             if (g2 >= 0 && draft_p >= spec_chain2) { guesses[1] = g2; return 2; }
         }
         return 1;
@@ -2135,13 +2165,20 @@ struct Engine::Impl : Scratch {
             embed(tokens, B, n_pos);
             if (dump) dumps.assign(n_layer, {});
             if (profile) { cudaDeviceSynchronize(); prof_t = now_ms(); }
+            const bool tl = B <= 1 + SPEC_MAX && !profile && wait_stats;      // timeline of a generation pass
+            double tl_t = 0;
+            const auto tl_mark = [&](int k) { if (!tl) return; CU(cudaStreamSynchronize(0)); const double t = now_ms(); tl_acc[k] += t - tl_t; tl_t = t; };
+            if (tl) { CU(cudaStreamSynchronize(0)); tl_t = now_ms(); if (tl_end > 0) tl_acc[TL_BETWEEN] += tl_t - tl_end; ++tl_n; tl_tok += B; }
             for (int il = 0; il < n_layer; ++il) {
                 Layer & l = layers[il];
                 if (l.n_ff_exp && moe_early) {
                     // The experts take their input from before the layer's mixer: route first, and the
                     // CPU experts run while the GPU does the mixer and the shared expert.
                     layer_reads(l);
-                    std::future<double> fut = std::async(std::launch::async, moe_front(l, B, false));
+                    auto job_fn = moe_front(l, B, false);
+                    const double launched = now_ms();
+                    if (tl) { tl_acc[TL_ROUTE] += launched - tl_t; tl_t = launched; }
+                    std::future<double> fut = std::async(std::launch::async, std::move(job_fn));
                     layer_mix(l);
                     moe_shared(l, B);
                     if (B <= 1 + SPEC_MAX && !profile && wait_stats) {
@@ -2152,7 +2189,10 @@ struct Engine::Impl : Scratch {
                         const double jm = fut.get();
                         const double wt = now_ms() - w0;
                         ws_wait[il] += wt; ws_job[il] += jm; ws_miss[il] += (double) ws_last_miss; ++ws_n;
+                        ws_lat[il] += ws_started - launched; ws_gpu[il] += w0 - launched;
+                        tl_acc[TL_WINDOW] += w0 - tl_t; tl_acc[TL_WAIT] += wt; tl_t = w0 + wt;
                         layer_moe_finish(l, jm);
+                        tl_mark(TL_TAIL);
                     } else
                     layer_moe_finish(l, fut.get());
                 } else if (l.n_ff_exp) {
@@ -2162,6 +2202,7 @@ struct Engine::Impl : Scratch {
                 } else {
                     layer_mixer(l);
                     if (l.n_ff) layer_dense_ffn(l);
+                    tl_mark(TL_OTHER);
                 }
                 if (dump) {
                     dumps[il].resize((size_t) E * S);
@@ -2171,6 +2212,8 @@ struct Engine::Impl : Scratch {
             }
             trunk_out(1);
             head(B, logits_last, logits_all, 0);
+            tl_mark(TL_HEAD);
+            if (tl) tl_end = tl_t;
         } else {
             // Two halves, one behind the other: while the CPU computes the experts of one
             // half, the GPU runs the mixer of the other. Per layer the first half goes
@@ -2207,8 +2250,10 @@ struct Engine::Impl : Scratch {
         hist.insert(hist.end(), tokens, tokens + B);
         n_pos += B;
         tm.tokens += B;
+        const double c0 = now_ms();
         age_counts(B);
         cache_token(B);                    // the GPU is idle here: uploads may start
+        tl_cache += now_ms() - c0;
         tm.dense_ms += (now_ms() - t_start) - (tm.expert_ms - e0);
     }
 

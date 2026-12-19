@@ -13,7 +13,7 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB DDR5-6400, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, 12-turn chat session through the server, `--ctx 262144` | 65 to 78 tok/s (71 on average) | 20.5 tok/s |
+| Generation, 12-turn chat session through the server, `--ctx 262144` | 67 to 81 tok/s (75 on average) | 20.5 tok/s |
 | Generation right after a 16K-token prompt, no speculation | 53 tok/s | 1.3 tok/s at 26K |
 | Prefill, 4,096-token prompt | 1,500 tok/s | 294 tok/s |
 | Prefill, 16K-token prompt | 2,100 tok/s | |
@@ -64,7 +64,9 @@ done, if not, the recurrent layers fall back to a saved state, so a wrong guess
 never changes the output. How many guesses go along depends on the head's
 probability for them: none below 30 %, a second chained guess when the first has
 90 % and the second 70 %. The head only reads the output rows of 32,768 likely
-tokens instead of the whole 805 MB matrix.
+tokens instead of the whole 805 MB matrix. Making a guess takes about 1 ms: the
+extra layer's experts are computed for the guessed position only, and the CPU's
+share of them runs while the GPU does that layer's attention.
 
 **Prefill.** Up to 16,384 tokens walk the layers at a time (`--wide`), in
 sub-batches of 4,096 (`--batch`). At that size the work is ordinary matrix
@@ -81,8 +83,10 @@ about 10.5 ms per token with every expert in VRAM; measured that way it takes
 cost 2 to 15 µs each because they wait on memory, not because of their number:
 fusing them into fewer launches was tried and gained nothing. The CPU reads
 experts at 56 GB/s whatever the thread count and page size; that is the RAM.
-With speculation a pass still waits about 2.5 ms for the CPU, mostly in six
-early layers whose expert use is spread widest (`NC_WAIT_STATS=1` prints it per
+A speculative pass (2.1 tokens, 23 ms) spends 10 ms in the expert layers' GPU
+work, 2 ms waiting for the CPU's experts (mostly in six early layers whose
+expert use is spread widest), 2 ms on the guesses and the rest in the other
+layers and the output head (`NC_WAIT_STATS=1` prints this, and the wait per
 layer). So the lever that remains is the share of expert calls that find their
 expert in VRAM.
 
