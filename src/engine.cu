@@ -1163,7 +1163,7 @@ struct Engine::Impl : Scratch {
         k_read<<<B, 1024>>>(streams, w, nw, out, E, S, rms_eps);
     }
     void write(const Layer & l, const float * mix, const float * w, const float * u, int B) {
-        if (abl_r) {
+        if (abl_r && abl_on[abl_idx((int) (&l - layers.data()))]) {
             const int split = B <= 16 ? abl_split : 1;     // few tokens: as many blocks as the plain write uses
             k_write_abl<<<B * split, 256>>>(streams, mix, w, u, abl_dir((int) (&l - layers.data())), abl_scale, E, S, split);
         }
@@ -1178,9 +1178,11 @@ struct Engine::Impl : Scratch {
     int abl_n = 0;                 // 1: one direction for all layers, n_layer: one per layer
     float abl_scale = 1.0f;
     int abl_split = getenv("NC_ABL_SPLIT") ? atoi(getenv("NC_ABL_SPLIT")) : 12;
-    const float * abl_dir(int il) const { return abl_r + (size_t) (abl_n == 1 ? 0 : std::min(il, abl_n - 1)) * E; }
+    std::vector<char> abl_on;      // per direction: not zero (in a per-layer file a zero vector leaves that layer as it is)
+    int abl_idx(int il) const { return abl_n == 1 ? 0 : std::min(il, abl_n - 1); }
+    const float * abl_dir(int il) const { return abl_r + (size_t) abl_idx(il) * E; }
     void ablate(float * u, int B, int il) {
-        if (abl_r) k_ablate<<<B, 1024>>>(u, abl_dir(il), abl_scale, E);
+        if (abl_r && abl_on[abl_idx(il)]) k_ablate<<<B, 1024>>>(u, abl_dir(il), abl_scale, E);
     }
     void load_ablation() {
         if (opt.ablate_file.empty() || opt.ablate_scale == 0.0f) return;
@@ -1200,16 +1202,20 @@ struct Engine::Impl : Scratch {
         for (uint32_t k = 0; k < hd[3]; ++k) {
             double ss = 0.0;
             for (int i = 0; i < E; ++i) ss += (double) r[(size_t) k * E + i] * r[(size_t) k * E + i];
-            if (!(ss > 1e-20) || !std::isfinite(ss)) throw std::runtime_error("ablation: direction " + std::to_string(k) + " in " + opt.ablate_file + " is zero or not finite");
+            if (!std::isfinite(ss)) throw std::runtime_error("ablation: direction " + std::to_string(k) + " in " + opt.ablate_file + " is not finite");
+            abl_on.push_back(ss > 1e-20);
+            if (!abl_on.back()) continue;
             const double sc = 1.0 / std::sqrt(ss);
             for (int i = 0; i < E; ++i) r[(size_t) k * E + i] = (float) (r[(size_t) k * E + i] * sc);
         }
+        const int n_on = (int) std::count(abl_on.begin(), abl_on.end(), (char) 1);
+        if (n_on == 0) throw std::runtime_error("ablation: " + opt.ablate_file + " holds only zero vectors");
         abl_n = (int) hd[3];
         abl_scale = opt.ablate_scale;
         abl_r = dalloc<float>(r.size());
         CU(cudaMemcpy(abl_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice));
-        fprintf(stderr, "ablation: %s, %s, scale %g\n", opt.ablate_file.c_str(),
-                abl_n == 1 ? "one direction for all layers" : "one direction per layer", abl_scale);
+        if (abl_n == 1) fprintf(stderr, "ablation: %s, one direction for all layers, scale %g\n", opt.ablate_file.c_str(), abl_scale);
+        else fprintf(stderr, "ablation: %s, one direction per layer (%d of %d layers), scale %g\n", opt.ablate_file.c_str(), n_on, abl_n, abl_scale);
     }
 
     void gdp(Layer & l, int B) {
