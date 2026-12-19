@@ -90,6 +90,39 @@ layers and the output head (`NC_WAIT_STATS=1` prints this, and the wait per
 layer). So the lever that remains is the share of expert calls that find their
 expert in VRAM.
 
+## Ablating a direction (`--ablate`)
+
+`--ablate file.abl` removes one direction from the model's residual streams
+while it runs: from the token embedding and from every layer output before it
+is written (the draft layer's too). A write mixes the streams with the same
+coefficients for every element, so a direction that is never written is never
+there. That is the result of orthogonalizing the embedding and every output
+projection against the direction ("abliteration"), with the GGUF, the expert
+cache and the down file untouched. `--ablate-scale X` removes only that share
+(0: off). The setting is fixed at start; the server then reports its model as
+`<alias>-abl` unless `--alias` is given.
+
+`tools/abl_direction.py` makes the file from two prompt lists you supply (one
+the model refuses, one it answers): token ids through the server's chat
+template, `nc-run --prompts-file ids --dump-layers out` dumps the last token's
+streams for all prompts with the model loaded once (24 prompts in 4 s), the
+difference of the two means after a layer is a candidate direction, and
+`refusals` counts declined prompts on a running server. The steps are in the
+script's header.
+
+Measured with stand-in directions (German against English prompts at layer 20,
+and a random one; no refusal lists were at hand, so the effect on refusals is
+not measured):
+
+- the direction's share of a stream's length after any layer: up to 26 % without
+  the flag, 5e-8 with it (single tokens and large-batch prefill);
+- 4,096 tokens of normal text against the stock model: same top token at 96.2 %
+  (language direction) and 98.1 % (random), KL 0.009 and 0.003; two stock runs
+  agree at 99.3 %, KL 0.0005, and `--ablate-scale 0` is within that;
+- speed: with every expert in VRAM 15.6 instead of 15.4 ms per token (1.1 %),
+  the chat session 74.5 instead of 75.7 tok/s, prefill of 4,096 and 16K tokens
+  unchanged, guesses accepted as often as without (76 to 88 %).
+
 ## Build
 
 ```sh
@@ -145,7 +178,7 @@ preloading; it is just not updated at exit.
   after the next start. Without it the first few hundred tokens run slower.
 - Options: `--ctx N` (the largest context; each 1,000 tokens that are in use cost
   about 6 MB of VRAM, taken from the expert cache as the context grows and given
-  back when a shorter conversation starts), `--batch N` and `--wide N` (prefill sub-batch and tokens per expert pass, defaults 4096 and 16384; their scratch memory comes out of the expert cache, `--batch 256` gives the cache about 2.5 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`,
+  back when a shorter conversation starts), `--batch N` and `--wide N` (prefill sub-batch and tokens per expert pass, defaults 4096 and 16384; their scratch memory comes out of the expert cache, `--batch 256` gives the cache about 2.5 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`, `--ablate file.abl` and `--ablate-scale X` (see above),
   `--api-key k` (or `NC_API_KEY`, or `--api-key-file f`: first line of the file), `--reasoning-effort low|high|max` (default for
   requests that do not say), `--expert-cache-mb N`, `--no-spec` (no speculative decoding), `--bf16`.
 - `timings.draft_n` and `timings.draft_n_accepted` in the response count the guesses.

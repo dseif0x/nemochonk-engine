@@ -298,6 +298,47 @@ __global__ void k_write(float * __restrict__ streams, const float * __restrict__
     for (int j = 0; j < S; ++j) streams[(size_t) i * S + j] = o[j];
 }
 
+// Ablation: remove the component along the unit vector r, u -= scale * (u . r) * r.   (one block per token)
+__global__ void k_ablate(float * __restrict__ u, const float * __restrict__ r, float scale, int E) {
+    __shared__ float sh[32];
+    u += (size_t) blockIdx.x * E;
+    float d = 0.0f;
+    for (int i = threadIdx.x; i < E; i += blockDim.x) d += u[i] * r[i];
+    const float c = scale * block_sum(d, sh);
+    for (int i = threadIdx.x; i < E; i += blockDim.x) u[i] -= c * r[i];
+}
+
+// k_write with the update ablated on the way in (upd itself stays as it is). A token is spread
+// over `split` blocks: each computes the dot product itself and writes its share of the elements
+// (for one token the launch is then as wide as k_write's; the vectors are 12 KB and in cache).
+__global__ void k_write_abl(float * __restrict__ streams, const float * __restrict__ mix,
+                            const float * __restrict__ w, const float * __restrict__ upd,
+                            const float * __restrict__ r, float scale, int E, int S, int split) {
+    __shared__ float sh[32];
+    const int tok = blockIdx.x / split, part = blockIdx.x % split;
+    streams += (size_t) tok * E * S; upd += (size_t) tok * E;
+    float d = 0.0f;
+    for (int i = threadIdx.x; i < E; i += blockDim.x) d += upd[i] * r[i];
+    d = warp_sum(d);                                   // block_sum without its second barrier: sh is written once
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = d;
+    __syncthreads();
+    float c = 0.0f;
+    for (int i = 0; i < (int) blockDim.x >> 5; ++i) c += sh[i];
+    c *= scale;
+    const int per = (E + split - 1) / split, end = min(E, (part + 1) * per);
+    for (int i = part * per + threadIdx.x; i < end; i += blockDim.x) {
+        float s[4], o[4];
+        for (int j = 0; j < S; ++j) s[j] = streams[(size_t) i * S + j];
+        const float u = upd[i] - c * r[i];
+        for (int j = 0; j < S; ++j) {
+            float v = w[j] * u;
+            for (int k = 0; k < S; ++k) v += mix[k + S * j] * s[k];
+            o[j] = v;
+        }
+        for (int j = 0; j < S; ++j) streams[(size_t) i * S + j] = o[j];
+    }
+}
+
 __global__ void k_init_streams(float * __restrict__ streams, const float * __restrict__ e, int n, int S) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;

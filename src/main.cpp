@@ -17,7 +17,7 @@ static double now_ms() {
 
 int main(int argc, char ** argv) {
     nc::EngineOptions opt;
-    std::string tokens_arg, dump_logits, dump_layers;
+    std::string tokens_arg, dump_logits, dump_layers, prompts_file;
     int n_gen = 0;
     size_t n_batch = 0;
     bool spec = false;
@@ -42,6 +42,9 @@ int main(int argc, char ** argv) {
         else if (a == "--wide") opt.n_wide = atoi(next().c_str());
         else if (a == "--bf16") opt.fp8 = false;
         else if (a == "--bf16-head") opt.fp8_head = false;
+        else if (a == "--ablate") opt.ablate_file = next();
+        else if (a == "--ablate-scale") opt.ablate_scale = (float) atof(next().c_str());
+        else if (a == "--prompts-file") prompts_file = next();
         else if (a == "--hot-file") opt.hot_file = next();
         else if (a == "--down-file") opt.down_file = next();
         else if (a == "--gen") n_gen = atoi(next().c_str());
@@ -49,10 +52,53 @@ int main(int argc, char ** argv) {
         else if (a == "--dump-layers") dump_layers = next();
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
+    if (!prompts_file.empty() && !opt.model_path.empty() && !dump_layers.empty()) {
+        // many prompts with the model loaded once: one prompt (token ids) per line; for each, the
+        // residual streams of its last token after every layer are appended to the dump file
+        FILE * in = fopen(prompts_file.c_str(), "r");
+        if (!in) { fprintf(stderr, "cannot open %s\n", prompts_file.c_str()); return 1; }
+        std::vector<std::vector<int32_t>> prompts(1);
+        bool in_num = false;
+        for (int c; (c = fgetc(in)) != EOF;) {
+            if (c >= '0' && c <= '9') {
+                if (!in_num) { prompts.back().push_back(0); in_num = true; }
+                prompts.back().back() = prompts.back().back() * 10 + (c - '0');
+            } else {
+                in_num = false;
+                if (c == '\n' && !prompts.back().empty()) prompts.emplace_back();
+            }
+        }
+        fclose(in);
+        if (prompts.back().empty()) prompts.pop_back();
+        try {
+            opt.mtp = false;
+            nc::Engine eng(opt);
+            FILE * f = fopen(dump_layers.c_str(), "wb");
+            if (!f) { fprintf(stderr, "cannot write %s\n", dump_layers.c_str()); return 1; }
+            std::vector<float> logits(eng.n_vocab());
+            const double t0 = now_ms();
+            for (const auto & p : prompts) {
+                eng.reset();
+                eng.set_dump_layers(false);
+                if (p.size() > 1) eng.decode(p.data(), (int) p.size() - 1, nullptr, nullptr);
+                eng.set_dump_layers(true);
+                eng.decode(p.back(), logits.data());
+                for (const auto & d : eng.layer_dumps()) fwrite(d.data(), sizeof(float), d.size(), f);
+            }
+            fclose(f);
+            fprintf(stderr, "%zu prompts in %.1f s; per prompt %zu layers x %d x 3 float32 in %s\n", prompts.size(), (now_ms() - t0) / 1000,
+                    eng.layer_dumps().size(), eng.n_embd(), dump_layers.c_str());
+        } catch (const std::exception & e) {
+            fprintf(stderr, "error: %s\n", e.what());
+            return 1;
+        }
+        return 0;
+    }
     if (opt.model_path.empty() || tokens_arg.empty()) {
         fprintf(stderr, "usage: nc-run -m model.gguf --tokens 1,2,3 [--gen N] [--ctx N] [--threads N]\n"
                         "              [--tokens-file f] [--expert-cache-mb N] [--hot-file f] [--batch N] [--spec] [--no-mtp] [--bf16] [--bf16-head]\n"
-                        "              [--dump-logits file] [--dump-layers file]\n");
+                        "              [--dump-logits file] [--dump-layers file] [--ablate file.abl] [--ablate-scale X]\n"
+                        "       nc-run -m model.gguf --prompts-file ids.txt --dump-layers file     (one prompt per line)\n");
         return 1;
     }
     n_batch = (size_t) std::max(1, opt.n_batch);

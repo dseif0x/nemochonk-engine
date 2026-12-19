@@ -535,6 +535,7 @@ struct Engine::Impl : Scratch {
             }
         }
         open_down_file();
+        load_ablation();
         out_head = mat("output.weight", opt.fp8 && opt.fp8_head);
         output_norm = fvec("output_norm.weight");
         hc_head_read = fvec("hc_head_read.weight");
@@ -1161,8 +1162,54 @@ struct Engine::Impl : Scratch {
     void read(const float * w, const float * nw, float * out, int B) {
         k_read<<<B, 1024>>>(streams, w, nw, out, E, S, rms_eps);
     }
-    void write(const float * mix, const float * w, const float * u, int B) {
-        k_write<<<nb((size_t) B * E), 256>>>(streams, mix, w, u, B * E, S);
+    void write(const Layer & l, const float * mix, const float * w, const float * u, int B) {
+        if (abl_r) {
+            const int split = B <= 16 ? abl_split : 1;     // few tokens: as many blocks as the plain write uses
+            k_write_abl<<<B * split, 256>>>(streams, mix, w, u, abl_dir((int) (&l - layers.data())), abl_scale, E, S, split);
+        }
+        else k_write<<<nb((size_t) B * E), 256>>>(streams, mix, w, u, B * E, S);
+    }
+
+    // ---- ablation (--ablate): one direction is taken out of the token embedding and of every
+    // layer output before it is written to the streams. A write mixes the streams with the same
+    // coefficients for every element, so a direction that is never written is never there:
+    // the same as orthogonalizing the embedding and every output projection against it.
+    float * abl_r = nullptr;       // [abl_n][E] unit vectors; nullptr: off
+    int abl_n = 0;                 // 1: one direction for all layers, n_layer: one per layer
+    float abl_scale = 1.0f;
+    int abl_split = getenv("NC_ABL_SPLIT") ? atoi(getenv("NC_ABL_SPLIT")) : 12;
+    const float * abl_dir(int il) const { return abl_r + (size_t) (abl_n == 1 ? 0 : std::min(il, abl_n - 1)) * E; }
+    void ablate(float * u, int B, int il) {
+        if (abl_r) k_ablate<<<B, 1024>>>(u, abl_dir(il), abl_scale, E);
+    }
+    void load_ablation() {
+        if (opt.ablate_file.empty() || opt.ablate_scale == 0.0f) return;
+        FILE * f = fopen(opt.ablate_file.c_str(), "rb");
+        if (!f) throw std::runtime_error("ablation: cannot open " + opt.ablate_file);
+        uint32_t hd[4] = {0, 0, 0, 0};
+        std::vector<float> r;
+        bool ok = fread(hd, 4, 4, f) == 4 && hd[0] == 0x4241434eu /* "NCAB" */ && hd[1] == 1;
+        if (ok && (int) hd[2] != E) { fclose(f); throw std::runtime_error("ablation: " + opt.ablate_file + " is for n_embd " + std::to_string(hd[2]) + ", the model has " + std::to_string(E)); }
+        if (ok && hd[3] != 1 && (int) hd[3] != n_layer) { fclose(f); throw std::runtime_error("ablation: " + opt.ablate_file + " holds " + std::to_string(hd[3]) + " directions; 1 or " + std::to_string(n_layer) + " (one per layer) are possible"); }
+        if (ok) {
+            r.resize((size_t) hd[3] * E);
+            ok = fread(r.data(), sizeof(float), r.size(), f) == r.size() && fgetc(f) == EOF;
+        }
+        fclose(f);
+        if (!ok) throw std::runtime_error("ablation: " + opt.ablate_file + " is not an .abl file (version 1) or is cut off");
+        for (uint32_t k = 0; k < hd[3]; ++k) {
+            double ss = 0.0;
+            for (int i = 0; i < E; ++i) ss += (double) r[(size_t) k * E + i] * r[(size_t) k * E + i];
+            if (!(ss > 1e-20) || !std::isfinite(ss)) throw std::runtime_error("ablation: direction " + std::to_string(k) + " in " + opt.ablate_file + " is zero or not finite");
+            const double sc = 1.0 / std::sqrt(ss);
+            for (int i = 0; i < E; ++i) r[(size_t) k * E + i] = (float) (r[(size_t) k * E + i] * sc);
+        }
+        abl_n = (int) hd[3];
+        abl_scale = opt.ablate_scale;
+        abl_r = dalloc<float>(r.size());
+        CU(cudaMemcpy(abl_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice));
+        fprintf(stderr, "ablation: %s, %s, scale %g\n", opt.ablate_file.c_str(),
+                abl_n == 1 ? "one direction for all layers" : "one direction per layer", abl_scale);
     }
 
     void gdp(Layer & l, int B) {
@@ -1648,7 +1695,7 @@ struct Engine::Impl : Scratch {
         mm(l.latent_up, lat_n, n_lat, upd, E, B);
         k_add<<<nb((size_t) B * E), 256>>>(upd, sh_o, B * E);
         prof("moe tail");
-        write(l.hc_ffn_mix, l.hc_ffn_write, upd, B);
+        write(l, l.hc_ffn_mix, l.hc_ffn_write, upd, B);
     }
     void moe_wide_experts(Layer & l, int B) {                // B: all tokens of the batch
         const int il = (int) (&l - layers.data());
@@ -1844,6 +1891,7 @@ struct Engine::Impl : Scratch {
             }
         }
         CU(cudaMemcpy(emb_d, h_emb, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice));
+        ablate(emb_d, B, 0);
     }
 
     // mixer and, where the layer has one, the read for the FFN
@@ -1858,7 +1906,7 @@ struct Engine::Impl : Scratch {
         const int B = nB;
         if (l.recr) gdp(l, B); else attention(l, B);
         prof(l.recr ? "gdp wo" : "attention");
-        write(l.hc_attn_mix, l.hc_attn_write, upd, B);
+        write(l, l.hc_attn_mix, l.hc_attn_write, upd, B);
         if (l.n_ff || l.n_ff_exp) {
             read(l.hc_ffn_read, l.ffn_norm, cur, B);
             prof("read/write");
@@ -1867,12 +1915,12 @@ struct Engine::Impl : Scratch {
     void layer_dense_ffn(Layer & l) {
         dense_ffn(l, nB);
         prof("dense ffn");
-        write(l.hc_ffn_mix, l.hc_ffn_write, upd, nB);
+        write(l, l.hc_ffn_mix, l.hc_ffn_write, upd, nB);
     }
     void layer_moe_finish(Layer & l, double cpu_ms) {
         moe_back(l, nB, cpu_ms);
         prof("moe tail");
-        write(l.hc_ffn_mix, l.hc_ffn_write, upd, nB);
+        write(l, l.hc_ffn_mix, l.hc_ffn_write, upd, nB);
     }
 
     // the two sets of a pipelined batch
@@ -1927,6 +1975,8 @@ struct Engine::Impl : Scratch {
             k_rms_norm_s<<<B, 1024>>>(emb_d, E, l.enorm, big, 2 * E, E, rms_eps);
             k_rms_norm_s<<<B, 1024>>>(hbuf + (size_t) hr * E, E, l.hnorm, big + E, 2 * E, E, rms_eps);
             mm(l.eh_proj, big, 2 * E, x0, E, B);
+            ablate(x0, B, n_layer);                    // the draft layer keeps its own residual: ablated like the trunk's,
+                                                       // so that its guesses stay those of the ablated model
             // Catching up only has to bring the layer's attention cache up to date; the experts
             // matter for the logits of the last token alone. They take their input from before the
             // attention, so the CPU's part runs while the GPU does the attention and the shared expert.
@@ -1938,6 +1988,7 @@ struct Engine::Impl : Scratch {
             k_rms_norm<<<B, 1024>>>(x0, l.attn_norm, cur, E, rms_eps);
             attention(l, B);
             k_sum<<<nb((size_t) B * E), 256>>>(res, x0, upd, B * E);
+            ablate(res, B, n_layer);
             if (last) {
                 k_rms_norm<<<B, 1024>>>(res, l.ffn_norm, cur, E, rms_eps);
                 moe_shared(l, B);
@@ -1947,6 +1998,7 @@ struct Engine::Impl : Scratch {
             i += B;
             if (last) {
                 k_add<<<nb(E), 256>>>(res + (size_t) (B - 1) * E, upd + (size_t) (B - 1) * E, E);
+                ablate(res + (size_t) (B - 1) * E, 1, n_layer);
                 k_rms_norm<<<1, 1024>>>(res + (size_t) (B - 1) * E, l.shared_head_norm, cur, E, rms_eps);
                 mm(sl_ready ? head_s : out_head, cur, E, logits_d, V, 1);
                 CU(cudaMemcpy(logits, logits_d, (size_t) (sl_ready ? draft_n : V) * sizeof(float), cudaMemcpyDeviceToHost));
@@ -2001,15 +2053,18 @@ struct Engine::Impl : Scratch {
         k_rms_norm_s<<<1, 1024>>>(emb_d, E, l.enorm, big, 2 * E, E, rms_eps);
         k_rms_norm_s<<<1, 1024>>>(mtp_h, E, l.hnorm, big + E, 2 * E, E, rms_eps);
         mm(l.eh_proj, big, 2 * E, x0, E, 1);
+        ablate(x0, 1, n_layer);
         k_rms_norm<<<1, 1024>>>(x0, l.pre_exp_norm, routed, E, rms_eps);
         std::future<double> fut = std::async(std::launch::async, moe_front(l, 1, false));   // as in mtp_run
         k_rms_norm<<<1, 1024>>>(x0, l.attn_norm, cur, E, rms_eps);
         attention(l, 1);
         k_sum<<<nb((size_t) E), 256>>>(res, x0, upd, E);
+        ablate(res, 1, n_layer);
         k_rms_norm<<<1, 1024>>>(res, l.ffn_norm, cur, E, rms_eps);
         moe_shared(l, 1);
         moe_back(l, 1, fut.get());
         k_add<<<nb(E), 256>>>(res, upd, E);
+        ablate(res, 1, n_layer);
         k_rms_norm<<<1, 1024>>>(res, l.shared_head_norm, cur, E, rms_eps);
         mm(sl_ready ? head_s : out_head, cur, E, logits_d, V, 1);
         const int nl = sl_ready ? draft_n : V;

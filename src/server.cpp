@@ -260,7 +260,7 @@ int main(int argc, char ** argv) {
     opt.n_ctx = 32768;
     std::string host = "127.0.0.1", alias = "nemochonk-nano", api_key, default_effort = "high";
     int port = 8080;
-    bool spec = true;
+    bool spec = true, alias_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(1); } return argv[++i]; };
@@ -275,7 +275,9 @@ int main(int argc, char ** argv) {
         else if (a == "--expert-cache-mb") opt.expert_cache_mb = atoi(next().c_str());
         else if (a == "--hot-file") opt.hot_file = next();
         else if (a == "--down-file") opt.down_file = next();
-        else if (a == "--alias") alias = next();
+        else if (a == "--alias") { alias = next(); alias_set = true; }
+        else if (a == "--ablate") opt.ablate_file = next();
+        else if (a == "--ablate-scale") opt.ablate_scale = (float) atof(next().c_str());
         else if (a == "--api-key") api_key = next();
         else if (a == "--api-key-file") {
             std::ifstream f(next());
@@ -289,11 +291,14 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
     opt.mtp = spec;
+    const bool ablated = !opt.ablate_file.empty() && opt.ablate_scale != 0.0f;
+    if (ablated && !alias_set) alias += "-abl";       // clients see that this is not the stock model
     if (const char * k = getenv("NC_API_KEY")) if (api_key.empty()) api_key = k;
     if (opt.model_path.empty()) {
         fprintf(stderr, "usage: nc-server -m model.gguf [--host H] [--port N] [--ctx N] [--batch N] [--threads N]\n"
                         "                 [--hot-file f] [--expert-cache-mb N] [--alias name] [--api-key k | --api-key-file f]\n"
-                        "                 [--reasoning-effort low|high|max] [--no-spec] [--bf16]\n");
+                        "                 [--reasoning-effort low|high|max] [--no-spec] [--bf16]\n"
+                        "                 [--ablate file.abl] [--ablate-scale X]\n");
         return 1;
     }
 
@@ -511,6 +516,7 @@ int main(int argc, char ** argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     fprintf(stderr, "nc-server: listening on http://%s:%d (model \"%s\", context %d)\n", host.c_str(), port, alias.c_str(), opt.n_ctx);
+    if (ablated) fprintf(stderr, "nc-server: ablation on (%s, scale %g)\n", opt.ablate_file.c_str(), opt.ablate_scale);
     if (!srv.bind_to_port(host, port)) {
         fprintf(stderr, "error: cannot listen on %s:%d\n", host.c_str(), port);
         return 1;
