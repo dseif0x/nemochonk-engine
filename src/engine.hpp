@@ -18,10 +18,13 @@ struct EngineOptions {
     bool kv_q8 = true;             // KV cache as 8-bit blocks with fp16 scales (5 KB per token) instead of fp32 (20 KB)
     bool mtp = true;               // load the MTP head (layer after the trunk) for speculative decoding
     std::string hot_file;          // expert usage, loaded at start (preload) and saved at exit
+    int n_parallel = 1;            // sequences (conversations) the engine holds at once; decode_batch() runs several in one pass
     std::string ablate_file;       // .abl file: a direction that is removed from everything written to the residual streams
     float ablate_scale = 1.0f;     // how much of it is removed (0: off)
     std::string down_file;         // the experts' down matrices by columns; written once if missing (24 GB), then used instead of the GGUF's
 };
+
+struct BatchItem { int seq; const int32_t * tokens; int n; };   // n tokens of one sequence: the next one and up to 2 guesses
 
 struct Timings {
     double dense_ms = 0, expert_ms = 0;
@@ -68,6 +71,20 @@ public:
     float draft_confidence() const;
     int32_t draft_more(int32_t guess);
     void debug_jump(int pos);      // benchmark only: continue as if the context held `pos` tokens
+
+    // Sequences. The calls above and below act on the bound sequence (0 at start). The attention
+    // caches of all sequences share --ctx positions.
+    //   decode_batch(items, n, logits): one pass over the next tokens of several sequences (and
+    //                 their guesses); logits [sum of tokens][n_vocab] in item order. Then, per
+    //                 sequence with guesses: seq_use(), reject() as after decode_spec. At most
+    //                 spec_sets() items may carry guesses, 15 tokens in all.
+    //   seq_release(): the bound sequence forgets its state and gives its cache positions back.
+    int n_seq() const;
+    int seq() const;
+    void seq_use(int s);
+    void seq_release();
+    int spec_sets() const;
+    void decode_batch(const BatchItem * items, int n_items, float * logits);
 
     // Debug: copy of the residual streams [n_embd][3] after layer il of the last decode.
     void set_dump_layers(bool on);

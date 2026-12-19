@@ -8,6 +8,7 @@
 
 #include <sys/mman.h>
 #include <algorithm>
+#include <climits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -119,6 +120,24 @@ struct Scratch {
     int cpu_layer = -1;
 };
 
+// The state of one conversation ("sequence"): the recurrent layers' memories, its range in the
+// attention caches, and where it stands. One sequence is bound at a time: its values then live
+// in the engine's own fields (n_pos, hist, the layers' state pointers ...), which is what all
+// single-sequence code works on. decode_batch() runs rows of several sequences in one pass.
+struct Seq {
+    std::vector<float *> conv, state, ck_conv, ck_state;   // per layer (null where the layer is not recurrent)
+    float * hb = nullptr;          // [HB_ROWS][E] trunk output states of the last pass (for the MTP head)
+    float * ck_h = nullptr;
+    int kv_base = 0, kv_cap = 0;   // its positions in the KV pool
+    // the rest is only current while the sequence is not bound
+    float * hbuf = nullptr;
+    int hb_first = -1, n_pos = 0, mtp_pos = 0, ck_pos = -1, spec_B = 0, sp_set = 0;
+    int32_t mtp_ahead = -1;
+    float draft_p = 0.0f;
+    std::vector<int32_t> hist;
+};
+struct Seg { int seq, r0, n, pos0; bool mid; int sp; };    // rows r0 .. r0+n of a pass belong to `seq`
+
 struct Engine::Impl : Scratch {
     EngineOptions opt;
     Gguf gg;
@@ -172,7 +191,16 @@ struct Engine::Impl : Scratch {
     uint64_t aged_tokens = 0;                  // tokens outside the wide prefill: they age the use counts
     // MTP head / speculative decoding
     bool has_mtp = false;
-    float * hbuf = nullptr;                    // trunk output states: row r = position hb_first + r
+    float * hbuf = nullptr;                    // trunk output states: row r = position hb_first + r (the sequence's hb or hbuf_big)
+    float * hbuf_big = nullptr;                // [Bmax + 2][E], for prompts; shared by the sequences
+    static constexpr int HB_ROWS = 8;
+    int hb_rows() const { return hbuf == hbuf_big ? Bmax + 2 : HB_ROWS; }
+    // sequences
+    std::vector<Seq> seqs;
+    int bound = 0;                             // the bound one
+    int n_sp = 1;                              // sets of mid-pass states: that many sequences of a batch may carry guesses
+    int sp_set = 0;                            // the set the bound sequence's last pass used
+    std::vector<Seg> segs;                     // the rows of a multi-sequence pass; empty: all rows are the bound sequence's
     int hb_first = -1;
     float * ck_h = nullptr;                    // the row of the checkpoint position - 1
     int mtp_pos = 0;                           // positions the MTP head has consumed
@@ -406,6 +434,8 @@ struct Engine::Impl : Scratch {
     }
 
     void load() {
+        if (opt.n_parallel > 1 && !opt.kv_q8) { fprintf(stderr, "several sequences need the 8-bit KV cache: running with one\n"); opt.n_parallel = 1; }
+        n_sp = std::clamp(opt.n_parallel, 1, getenv("NC_SPEC_SETS") ? atoi(getenv("NC_SPEC_SETS")) : 2);
         const std::string a = "nemochonk.";
         E = (int) gg.u(a + "embedding_length");
         V = (int) gg.u(a + "vocab_size");
@@ -476,11 +506,10 @@ struct Engine::Impl : Scratch {
                 l.ssm_a = fvec(b + "ssm_a.weight");
                 l.dt_b = fvec(b + "ssm_dt.bias");
                 l.ssm_norm = fvec(b + "ssm_norm.weight");
-                l.conv_state = dalloc<float>((size_t) gC * (gK - 1));
-                l.state = dalloc<float>((size_t) gH * gV * gD);
+                // conv_state / state point at the bound sequence's (seq_alloc)
                 if (has_mtp) {
-                    l.sp_conv = dalloc<float>((size_t) SPEC_MAX * gC * (gK - 1));
-                    l.sp_state = dalloc<float>((size_t) SPEC_MAX * gH * gV * gD);
+                    l.sp_conv = dalloc<float>((size_t) n_sp * SPEC_MAX * gC * (gK - 1));
+                    l.sp_state = dalloc<float>((size_t) n_sp * SPEC_MAX * gH * gV * gD);
                 }
             } else {
                 l.idx_qb = mat(b + "indexer.attn_q_b.weight", opt.fp8);
@@ -580,8 +609,9 @@ struct Engine::Impl : Scratch {
             head_s.p = dalloc<uint8_t>((size_t) draft_n * E); head_s.ex = dalloc<uint8_t>((size_t) draft_n * E / 32);
             h_ema = dalloc<float>(V); d_sl = dalloc<int>(draft_n);
         }
-        hbuf = dalloc<float>((size_t) (Bmax + 2) * E);
-        ck_h = dalloc<float>(E);
+        hbuf_big = dalloc<float>((size_t) (Bmax + 2) * E);
+        mtp_h = dalloc<float>(E);
+        seq_alloc();
         CU(cudaDeviceSynchronize());
         fprintf(stderr, "nemochonk: %d layers, %.2f GiB on the GPU, loaded in %.1f s\n",
                 n_layer, dev_bytes / 1073741824.0, (now_ms() - t0) / 1000.0);
@@ -628,6 +658,58 @@ struct Engine::Impl : Scratch {
         s.h_emb = pinned<float>(B * E);
         s.h_ctl = pinned<int>(5 * (size_t) P); s.d_ctl = dalloc<int>(5 * (size_t) P);
         s.exp_h = dalloc<float>((size_t) P * xc_nff); s.exp_o = dalloc<float>((size_t) P * n_lat * (td ? xc_nff / 1024 : 1));
+    }
+
+    // ---- sequences
+    void seq_alloc() {
+        const size_t cb = (size_t) gC * (gK - 1), sb = (size_t) gH * gV * gD;
+        seqs.resize(std::max(1, opt.n_parallel));
+        for (Seq & q : seqs) {
+            for (const Layer & l : layers) {
+                q.conv.push_back(l.recr ? dalloc<float>(cb) : nullptr); q.state.push_back(l.recr ? dalloc<float>(sb) : nullptr);
+                q.ck_conv.push_back(l.recr ? dalloc<float>(cb) : nullptr); q.ck_state.push_back(l.recr ? dalloc<float>(sb) : nullptr);
+            }
+            q.hb = dalloc<float>((size_t) HB_ROWS * E); q.ck_h = dalloc<float>(E);
+            q.hbuf = q.hb;
+        }
+        bound = 0;
+        seq_load(0);
+    }
+    // the bound sequence's values, from the engine's fields into its Seq (they stay bound)
+    void seq_store() {
+        Seq & q = seqs[bound];
+        q.hbuf = hbuf; q.hb_first = hb_first; q.n_pos = n_pos; q.mtp_pos = mtp_pos; q.ck_pos = ck_pos; q.spec_B = spec_B; q.sp_set = sp_set;
+        q.mtp_ahead = mtp_ahead; q.draft_p = draft_p;
+    }
+    void seq_load(int s) {
+        bound = s;
+        Seq & q = seqs[s];
+        for (size_t i = 0; i < layers.size(); ++i) { layers[i].conv_state = q.conv[i]; layers[i].state = q.state[i]; }
+        ck_conv = q.ck_conv; ck_state = q.ck_state; ck_h = q.ck_h;
+        hbuf = q.hbuf; hb_first = q.hb_first; n_pos = q.n_pos; mtp_pos = q.mtp_pos; ck_pos = q.ck_pos; spec_B = q.spec_B; sp_set = q.sp_set;
+        mtp_ahead = q.mtp_ahead; draft_p = q.draft_p;
+        hist.swap(q.hist);
+        if (!kv_org.empty()) kv_point(q.kv_base);
+    }
+    void seq_use(int s) {
+        if (s < 0 || s >= (int) seqs.size()) throw std::runtime_error("no such sequence");
+        if (s == bound) return;
+        if (hbuf == hbuf_big) {                // the prompt's output states are shared: keep the last one
+            if (has_mtp && n_pos > 0) {
+                mtp_catch_up();
+                CU(cudaMemcpy(seqs[bound].hb, hbuf + (size_t) (n_pos - 1 - hb_first) * E, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));
+                hb_first = n_pos - 1;
+            }
+            hbuf = seqs[bound].hb;
+        }
+        seq_store();
+        hist.swap(seqs[bound].hist);
+        seq_load(s);
+    }
+    // the bound sequence forgets everything and gives its cache range back
+    void seq_release() {
+        reset();
+        if (kv_unit && seqs[bound].kv_cap > 0 && seqs.size() > 1) { seqs[bound].kv_cap = 0; seqs[bound].kv_base = 0; kv_layout(-1, 0); }
     }
 
     // ---- GPU expert cache
@@ -685,6 +767,8 @@ struct Engine::Impl : Scratch {
                 l.qik = dalloc<int8_t>(nc * idx_dim); l.sik = dalloc<uint16_t>(nc * idx_dim / 32);
             }
             kv_cap = (int) nc;
+            kv_org.clear();
+            for (auto & a : kv_arrays()) kv_org.push_back(*a.p);
             CU(cudaMemGetInfo(&free_b, &total_b));
             budget = free_b > reserve ? free_b - reserve : 0;
             if (opt.expert_cache_mb >= 0) budget = std::min(budget, (size_t) opt.expert_cache_mb << 20);
@@ -752,13 +836,89 @@ struct Engine::Impl : Scratch {
         return a;
     }
     // the arrays end at the arena: array i of a cache of `cap` positions starts cap * (bytes of i and the arrays behind it) before it
+    // The cache is one pool of positions for all sequences; each sequence owns a range of it
+    // (Seq::kv_base, kv_cap) and the layers' pointers are those of the bound sequence's range.
+    std::vector<uint8_t *> kv_org;             // where each array's position 0 is, in kv_arrays() order
+    void kv_point(int base) {
+        size_t i = 0;
+        for (auto & a : kv_arrays()) *a.p = kv_org[i++] + (size_t) base * a.unit;
+    }
     void kv_bind(int cap) {
         size_t rest = kv_unit;
-        for (auto & a : kv_arrays()) { *a.p = arena - (size_t) cap * rest; rest -= a.unit; }
+        kv_org.clear();
+        for (auto & a : kv_arrays()) { kv_org.push_back(arena - (size_t) cap * rest); rest -= a.unit; }
+        kv_point(seqs.empty() ? 0 : seqs[bound].kv_base);
     }
     void kv_clear(int from, int to) {
         if (to <= from) return;
-        for (auto & a : kv_arrays()) CU(cudaMemset(*a.p + (size_t) from * a.unit, 0, (size_t) (to - from) * a.unit));
+        size_t i = 0;
+        for (auto & a : kv_arrays()) { CU(cudaMemset(kv_org[i] + (size_t) from * a.unit, 0, (size_t) (to - from) * a.unit)); ++i; }
+    }
+    // n positions from `from` to `to` inside the pool (the ranges may overlap)
+    static void dev_move(uint8_t * d, const uint8_t * s0, size_t n) {
+        if (!n || d == s0) return;         // in pieces no longer than the distance, in the direction that never overwrites unread data
+        const size_t dist = d < s0 ? (size_t) (s0 - d) : (size_t) (d - s0);
+        const size_t piece = std::min(n, dist);
+        if (d < s0) for (size_t o = 0; o < n; o += piece) CU(cudaMemcpy(d + o, s0 + o, std::min(piece, n - o), cudaMemcpyDeviceToDevice));
+        else for (size_t o = n; o > 0;) { const size_t c = std::min(piece, o); o -= c; CU(cudaMemcpy(d + o, s0 + o, c, cudaMemcpyDeviceToDevice)); }
+    }
+    void kv_move(int from, int to, int n) {
+        if (from == to || n <= 0) return;
+        size_t i = 0;
+        for (auto & a : kv_arrays()) { dev_move(kv_org[i] + (size_t) to * a.unit, kv_org[i] + (size_t) from * a.unit, (size_t) n * a.unit); ++i; }
+    }
+    // the pool's size for `total` positions: doubling while small, then in steps
+    int kv_pool_level(int total) const {
+        int cap = KV_STEP;
+        while (cap < total) cap *= 2;
+        if (cap - total > 2 * KV_STEP) cap = (total + 2 * KV_STEP - 1) / (2 * KV_STEP) * (2 * KV_STEP);
+        return kv_round(std::min(cap, opt.n_ctx));
+    }
+    int kv_seq_level(int need) const { return kv_round(std::min((need + KV_STEP - 1) / KV_STEP * KV_STEP, opt.n_ctx)); }
+    // The bound sequence gets room for `need` positions (and gives room back when it holds far
+    // more): the ranges are laid out again one behind the other, and the pool follows their sum.
+    void kv_need(int need, bool may_shrink = false) {
+        if (!kv_unit) return;                  // fp32 caches: one sequence, full size
+        Seq & q = seqs[bound];
+        if (need <= q.kv_cap && !(may_shrink && q.kv_cap >= kv_seq_level(need) + 2 * KV_STEP)) return;
+        kv_layout(bound, need);
+    }
+    void kv_layout(int who, int need) {        // who < 0: only close the gaps
+        seq_store();
+        CU(cudaDeviceSynchronize());
+        const int limit = kv_elastic ? kv_round(opt.n_ctx) : kv_cap;
+        std::vector<int> order;
+        for (int s = 0; s < (int) seqs.size(); ++s) if (seqs[s].kv_cap > 0 || s == who) order.push_back(s);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return (seqs[a].kv_cap > 0 ? seqs[a].kv_base : INT_MAX) < (seqs[b].kv_cap > 0 ? seqs[b].kv_base : INT_MAX); });
+        const auto used = [&](int s) { return seqs[s].kv_cap > 0 ? std::min(seqs[s].kv_cap, std::max(seqs[s].n_pos, seqs[s].mtp_pos) + 1) : 0; };
+        std::vector<int> cap(seqs.size(), 0);
+        long total = 0;
+        if (who >= 0) need = std::max(need, used(who));
+        for (int s : order) { cap[s] = s == who ? kv_seq_level(need) : seqs[s].kv_cap; total += cap[s]; }
+        if (total > limit) {                   // tight: the others keep only what they use
+            total = 0;
+            for (int s : order) { if (s != who) cap[s] = std::min(cap[s], kv_round(used(s) + 64)); total += cap[s]; }
+            if (total > limit && who >= 0) { total -= cap[who]; cap[who] = kv_round(need); total += cap[who]; }
+            if (total > limit) throw std::runtime_error("context full: the conversations together need " + std::to_string(total) + " positions, the context holds " + std::to_string(limit));
+        }
+        int extent = 0;
+        for (int s : order) if (seqs[s].kv_cap > 0) extent = std::max(extent, seqs[s].kv_base + used(s));
+        if (kv_elastic && kv_pool_level((int) total) > kv_cap) kv_resize(kv_pool_level((int) total), extent);
+        std::vector<int> base(seqs.size(), 0);
+        int at = 0;
+        for (int s : order) { base[s] = at; at += cap[s]; }
+        for (int s : order) if (seqs[s].kv_cap > 0 && base[s] < seqs[s].kv_base) kv_move(seqs[s].kv_base, base[s], used(s));          // down, lowest first
+        for (size_t i = order.size(); i-- > 0;) { const int s = order[i]; if (seqs[s].kv_cap > 0 && base[s] > seqs[s].kv_base) kv_move(seqs[s].kv_base, base[s], used(s)); }
+        for (int s : order) {
+            const int u = used(s);
+            const bool fresh = seqs[s].kv_cap == 0 || base[s] != seqs[s].kv_base || cap[s] > seqs[s].kv_cap;
+            seqs[s].kv_base = base[s]; seqs[s].kv_cap = cap[s];
+            if (fresh) kv_clear(base[s] + u, base[s] + cap[s]);
+        }
+        if (kv_elastic && kv_pool_level((int) total) < kv_cap) kv_resize(kv_pool_level((int) total), (int) total);
+        kv_point(seqs[bound].kv_base);
+        CU(cudaDeviceSynchronize());
     }
     // the cache gets room for `cap` positions; the first `keep` positions survive
     void kv_resize(int cap, int keep) {
@@ -767,17 +927,8 @@ struct Engine::Impl : Scratch {
         keep = std::min(kv_round(keep), std::min(cap, kv_cap));
         const auto arrs = kv_arrays();
         const int old = kv_cap;
-        std::vector<uint8_t *> src;
-        for (auto & a : arrs) src.push_back(*a.p);
-        auto move = [&](size_t i) {            // in pieces no longer than the distance, in the direction that never overwrites unread data
-            const size_t n = (size_t) keep * arrs[i].unit;
-            uint8_t * d = *arrs[i].p; const uint8_t * s0 = src[i];
-            if (!n || d == s0) return;
-            const size_t dist = d < s0 ? (size_t) (s0 - d) : (size_t) (d - s0);
-            const size_t piece = std::min(n, dist);
-            if (d < s0) for (size_t o = 0; o < n; o += piece) CU(cudaMemcpy(d + o, s0 + o, std::min(piece, n - o), cudaMemcpyDeviceToDevice));
-            else for (size_t o = n; o > 0;) { const size_t c = std::min(piece, o); o -= c; CU(cudaMemcpy(d + o, s0 + o, c, cudaMemcpyDeviceToDevice)); }
-        };
+        const std::vector<uint8_t *> src = kv_org;
+        auto move = [&](size_t i) { dev_move(kv_org[i], src[i], (size_t) keep * arrs[i].unit); };
         if (cap > old) {                       // grows: every array moves down, the first one first
             xc_set_gap(kv_gap_for(cap));
             kv_bind(cap);
@@ -1221,14 +1372,27 @@ struct Engine::Impl : Scratch {
     void gdp(Layer & l, int B) {
         // q | k | v into one channel vector, conv + SiLU, then the delta updates
         const bool mid = save_mid && active == 0;       // the state after the first token of a speculative pair
+        const int il = (int) (&l - layers.data());
+        const size_t cb = (size_t) gC * (gK - 1), sb = (size_t) gH * gV * gD;
+        // the state part, once per sequence in the pass: fn(conv state, state, mid conv, mid state, first row, rows)
+        const auto each = [&](const auto & fn) {
+            if (segs.empty()) { fn(l.conv_state, l.state, mid ? l.sp_conv : nullptr, mid ? l.sp_state : nullptr, 0, B); return; }
+            for (const Seg & g : segs)
+                fn(seqs[g.seq].conv[il], seqs[g.seq].state[il], g.mid ? l.sp_conv + (size_t) g.sp * SPEC_MAX * cb : nullptr,
+                   g.mid ? l.sp_state + (size_t) g.sp * SPEC_MAX * sb : nullptr, g.r0, g.n);
+        };
         if (l.w_gdp.p && B < 16) {
             // a few tokens: all six projections in one launch, a row of `big` is q | k | v | gate | alpha | beta
             const int cs = l.w_gdp.rows;
             mm(l.w_gdp, cur, E, big, cs, B);
             prof("gdp proj");
-            k_gdp_conv<<<nb(gC), 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK, B, mid ? l.sp_conv : nullptr, cs);
-            k_gdp_step<<<gH, 1024>>>(l.state, mixed, gC, big + gC + gH * gV, big + gC + gH * gV + gH, l.dt_b, l.ssm_a, big + gC,
-                                   l.ssm_norm, gout, gH, gD, gV, gR, rms_eps, B, mid ? l.sp_state : nullptr, cs, cs, cs);
+            each([&](float * conv, float * state, float * mc, float * ms, int r0, int n) {
+                const float * row = big + (size_t) r0 * cs;
+                float * mx = mixed + (size_t) r0 * gC;
+                k_gdp_conv<<<nb(gC), 256>>>(conv, l.conv_w, row, mx, gC, gK, n, mc, cs);
+                k_gdp_step<<<gH, 1024>>>(state, mx, gC, row + gC + gH * gV, row + gC + gH * gV + gH, l.dt_b, l.ssm_a, row + gC,
+                                       l.ssm_norm, gout + (size_t) r0 * gH * gV, gH, gD, gV, gR, rms_eps, n, ms, cs, cs, cs);
+            });
             prof("gdp step");
             mm(l.wo, gout, gH * gV, upd, E, B);
             return;
@@ -1240,47 +1404,52 @@ struct Engine::Impl : Scratch {
         mm(l.alpha, cur, E, alpha, gH, B);
         mm(l.beta, cur, E, beta, gH * gR, B);
         prof("gdp proj");
-        k_gdp_conv<<<nb(gC), 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK, B, mid ? l.sp_conv : nullptr, gC);
-        if (B >= 16 && !save_mid) {
+        if (B >= 16 && !save_mid && segs.empty()) {
+            k_gdp_conv<<<nb(gC), 256>>>(l.conv_state, l.conv_w, big, mixed, gC, gK, B, nullptr, gC);
             k_gdp_prep<<<dim3(gH * (gR + 1), B), gD>>>(mixed, gC, alpha, beta, l.dt_b, l.ssm_a, gH, gD, gR);
             k_gdp_chain<<<gH, 1024>>>(l.state, mixed, gC, alpha, beta, gate, gout, gH, gD, gV, gR, B);
             k_gdp_norm<<<dim3(gH, B), gV>>>(gout, l.ssm_norm, gH, gV, rms_eps);
         } else
-        k_gdp_step<<<gH, 1024>>>(l.state, mixed, gC, alpha, beta, l.dt_b, l.ssm_a, gate, l.ssm_norm, gout,
-                               gH, gD, gV, gR, rms_eps, B, mid ? l.sp_state : nullptr, gH, gH * gR, gH * gV);
+        each([&](float * conv, float * state, float * mc, float * ms, int r0, int n) {
+            float * mx = mixed + (size_t) r0 * gC;
+            k_gdp_conv<<<nb(gC), 256>>>(conv, l.conv_w, big + (size_t) r0 * gC, mx, gC, gK, n, mc, gC);
+            k_gdp_step<<<gH, 1024>>>(state, mx, gC, alpha + (size_t) r0 * gH, beta + (size_t) r0 * gH * gR, l.dt_b, l.ssm_a,
+                                   gate + (size_t) r0 * gH * gV, l.ssm_norm, gout + (size_t) r0 * gH * gV,
+                                   gH, gD, gV, gR, rms_eps, n, ms, gH, gH * gR, gH * gV);
+        });
         prof("gdp step");
         mm(l.wo, gout, gH * gV, upd, E, B);
     }
 
     void attention(Layer & l, int B) {
-        const int n_max = pos0 + B;
         const int qd = n_head * head_dim;
         mm(l.wq, cur, E, aq, qd, B);
         const bool q8 = l.qk != nullptr;
+        if (!q8 && !segs.empty()) throw std::runtime_error("several sequences in a pass need the 8-bit KV cache");
         float * tk = big, * tv = big + (size_t) B * head_dim, * tik = big + (size_t) 2 * B * head_dim;
         mm(l.wk, cur, E, q8 ? tk : l.cache_k + (size_t) pos0 * head_dim, head_dim, B);
         mm(l.wv, cur, E, q8 ? tv : l.cache_v + (size_t) pos0 * head_dim, head_dim, B);
         // indexer key: LayerNorm(W_ik x)
         mm(l.idx_k, cur, E, akv, idx_dim, B);
         k_layer_norm<<<B, 128>>>(akv, l.idx_k_norm, l.idx_k_norm_b, q8 ? tik : l.cache_ik + (size_t) pos0 * idx_dim, idx_dim, ln_eps);
-        if (q8) {
-            k_q8_store<<<B, head_dim>>>(tk, l.qk, l.sk, pos0, head_dim);
-            k_q8_store<<<B, head_dim>>>(tv, l.qv, l.sv, pos0, head_dim);
-            k_q8_store<<<B, idx_dim>>>(tik, l.qik, l.sik, pos0, idx_dim);
-        }
-        const KVStore ck{l.cache_k, l.qk, l.sk}, cv{l.cache_v, l.qv, l.sv}, cik{l.cache_ik, l.qik, l.sik};
         prof("attn proj");
 
-        const bool sparse = n_max > top_k;
+        // sparse attention (a query keeps its top-k positions by indexer score) once a sequence is longer than top_k
+        bool any_sparse = segs.empty() ? pos0 + B > top_k : false;
+        for (const Seg & g : segs) any_sparse = any_sparse || g.pos0 + g.n > top_k;
         bool idx_gemm = false;
-        if (sparse) {
-            // sparse attention: every query keeps its top-k positions by indexer score
+        if (any_sparse) {
             k_layer_norm<<<B, 1024>>>(cur, l.idx_q_norm, l.idx_q_norm_b, iqn, E, ln_eps);
             mm(l.idx_qb, iqn, E, iq, idx_heads * idx_dim, B);
             mm(l.idx_proj, cur, E, iw, idx_heads, B);
             k_scale<<<nb(B * idx_heads), 256>>>(iw, B * idx_heads, 1.0f / sqrtf((float) (idx_dim * idx_heads)));
-            idx_gemm = cub && B >= gemm_min_b && (size_t) n_max * idx_dim <= g_w_cap && (size_t) B * idx_heads * idx_dim <= g_x_cap;
+            const int n_max = pos0 + B;
+            idx_gemm = segs.empty() && cub && B >= gemm_min_b && (size_t) n_max * idx_dim <= g_w_cap && (size_t) B * idx_heads * idx_dim <= g_x_cap;
             if (idx_gemm) {
+                if (q8) {
+                    k_q8_store<<<B, idx_dim>>>(tik, l.qik, l.sik, pos0, idx_dim);     // the keys of this batch are among those read
+                }
+                const KVStore cik{l.cache_ik, l.qik, l.sik};
                 k_keys_to_half<<<nb((size_t) n_max * idx_dim), 256>>>(cik, idx_dim, n_max, g_w);
                 CU(cudaMemsetAsync(g_amax, 0, sizeof(unsigned)));
                 const int qc = idx_heads * idx_dim;
@@ -1289,12 +1458,21 @@ struct Engine::Impl : Scratch {
             }
             prof("attn proj");
         }
-        for (int c0 = 0; c0 < B; c0 += att_cap) {      // the per-query buffers hold att_cap queries
-            const int Bc = std::min(att_cap, B - c0), p0 = pos0 + c0;
+        // the cache part, once per sequence in the pass: rows r0 .. r0+n at positions p00 ..
+        const auto part = [&](int r0, int n, int p00) {
+        if (q8) {
+            k_q8_store<<<n, head_dim>>>(tk + (size_t) r0 * head_dim, l.qk, l.sk, p00, head_dim);
+            k_q8_store<<<n, head_dim>>>(tv + (size_t) r0 * head_dim, l.qv, l.sv, p00, head_dim);
+            k_q8_store<<<n, idx_dim>>>(tik + (size_t) r0 * idx_dim, l.qik, l.sik, p00, idx_dim);
+        }
+        const KVStore ck{l.cache_k, l.qk, l.sk}, cv{l.cache_v, l.qv, l.sv}, cik{l.cache_ik, l.qik, l.sik};
+        const bool sparse = p00 + n > top_k;
+        for (int c0 = 0; c0 < n; c0 += att_cap) {      // the per-query buffers hold att_cap queries
+            const int Bc = std::min(att_cap, n - c0), p0 = p00 + c0, rc = r0 + c0;
             const int * idx = nullptr;
             int m_max = p0 + Bc;
             if (sparse) {
-                const float * qc = iq + (size_t) c0 * idx_heads * idx_dim, * wc = iw + (size_t) c0 * idx_heads;
+                const float * qc = iq + (size_t) rc * idx_heads * idx_dim, * wc = iw + (size_t) rc * idx_heads;
                 if (idx_gemm) {
                     // head products as matrix products over all keys, a few queries at a time
                     const int n_keys = p0 + Bc;
@@ -1319,14 +1497,20 @@ struct Engine::Impl : Scratch {
                 idx = att_idx;
                 m_max = top_k;
             }
-            k_attn_scores<<<dim3((m_max + 255) / 256, Bc), 256>>>(ck, aq + (size_t) c0 * qd, idx, att_m, top_k, p0, att_logits, m_max,
+            k_attn_scores<<<dim3((m_max + 255) / 256, Bc), 256>>>(ck, aq + (size_t) rc * qd, idx, att_m, top_k, p0, att_logits, m_max,
                                                                   1.0f / sqrtf((float) head_dim));
             prof("attn scores");
             k_attn_softmax<<<dim3(n_head, Bc), 256>>>(att_m, idx != nullptr, p0, att_logits, m_max, n_head);
-            CU(cudaMemsetAsync(att_out + (size_t) c0 * qd, 0, (size_t) Bc * qd * sizeof(float)));
+            CU(cudaMemsetAsync(att_out + (size_t) rc * qd, 0, (size_t) Bc * qd * sizeof(float)));
             k_attn_out<<<dim3((m_max + ATT_SLICE - 1) / ATT_SLICE, Bc), ATT_D>>>(cv, idx, att_m, top_k, p0, att_logits, m_max,
-                                                                              att_out + (size_t) c0 * qd);
+                                                                              att_out + (size_t) rc * qd);
             prof("attn out");
+        }
+        };
+        if (segs.empty()) part(0, B, pos0);
+        else {
+            for (const Seg & g : segs) { kv_point(seqs[g.seq].kv_base); part(g.r0, g.n, g.pos0); }
+            kv_point(seqs[bound].kv_base);
         }
         mm(l.wo, att_out, qd, upd, E, B);
     }
@@ -1951,15 +2135,18 @@ struct Engine::Impl : Scratch {
         if (has_mtp) CU(cudaMemcpy(hbuf + (size_t) row0 * E, cur, (size_t) nB * E * sizeof(float), cudaMemcpyDeviceToDevice));
     }
     // before a forward pass at n_pos: row 0 becomes the state of position n_pos - 1
-    void hb_shift() {
+    // (a pass of a few tokens keeps its states in the sequence's own rows, a prompt in the shared buffer)
+    void hb_shift(int B) {
         if (!has_mtp) return;
+        float * dst = B + 2 <= HB_ROWS ? seqs[bound].hb : hbuf_big;
         if (n_pos == 0) {
-            CU(cudaMemset(hbuf, 0, (size_t) E * sizeof(float)));
+            CU(cudaMemset(dst, 0, (size_t) E * sizeof(float)));
         } else {
             const int r = n_pos - 1 - hb_first;
-            if (r < 0 || r > Bmax + 1) throw std::runtime_error("MTP: lost the previous output state");
-            if (r != 0) CU(cudaMemcpy(hbuf, hbuf + (size_t) r * E, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));
+            if (r < 0 || r >= hb_rows()) throw std::runtime_error("MTP: lost the previous output state");
+            if (dst != hbuf || r != 0) CU(cudaMemcpy(dst, hbuf + (size_t) r * E, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));
         }
+        hbuf = dst;
         hb_first = n_pos - 1;
     }
 
@@ -1975,7 +2162,7 @@ struct Engine::Impl : Scratch {
             const bool last = logits && i + B == n;
             const int p0 = mtp_pos;
             const int hr = p0 - 1 - hb_first;
-            if (hr < 0 || hr + B > Bmax + 2) throw std::runtime_error("MTP: output states not available");
+            if (hr < 0 || hr + B > hb_rows()) throw std::runtime_error("MTP: output states not available");
             upload_embd(toks + i, B, p0);
             float * x0 = streams, * res = streams + (size_t) B * E;
             k_rms_norm_s<<<B, 1024>>>(emb_d, E, l.enorm, big, 2 * E, E, rms_eps);
@@ -2049,10 +2236,9 @@ struct Engine::Impl : Scratch {
     float * mtp_h = nullptr;
     int32_t draft_more(int32_t guess) {
         if (n_pos + 3 > opt.n_ctx || mtp_pos != n_pos + 1) { draft_p = 0.0f; return -1; }
-        if (kv_elastic && n_pos + 3 > kv_cap) kv_resize(kv_level(n_pos + 3), std::max(n_pos, mtp_pos) + 1);
+        kv_need(n_pos + 3);
         Layer & l = layers[n_layer];
         use(0);
-        if (!mtp_h) mtp_h = dalloc<float>(E);
         CU(cudaMemcpy(mtp_h, cur, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));   // the head input of the first guess
         upload_embd(&guess, 1, mtp_pos);
         float * x0 = streams, * res = streams + (size_t) E;
@@ -2086,7 +2272,7 @@ struct Engine::Impl : Scratch {
         save_mid = n > 1;
         try { forward(toks, n, nullptr, logits); } catch (...) { save_mid = false; throw; }
         save_mid = false;
-        spec_B = n;
+        spec_B = n; sp_set = 0;
     }
     // what goes along with `next`: 0, 1 or 2 guesses, by how sure the head is
     int draft_plan(int32_t next, int32_t * guesses) {
@@ -2119,8 +2305,8 @@ struct Engine::Impl : Scratch {
         const size_t cb = (size_t) gC * (gK - 1), sb = (size_t) gH * gV * gD;
         for (auto & l : layers) {
             if (!l.recr) continue;
-            CU(cudaMemcpy(l.conv_state, l.sp_conv + (keep - 1) * cb, cb * sizeof(float), cudaMemcpyDeviceToDevice));
-            CU(cudaMemcpy(l.state, l.sp_state + (keep - 1) * sb, sb * sizeof(float), cudaMemcpyDeviceToDevice));
+            CU(cudaMemcpy(l.conv_state, l.sp_conv + ((size_t) sp_set * SPEC_MAX + keep - 1) * cb, cb * sizeof(float), cudaMemcpyDeviceToDevice));
+            CU(cudaMemcpy(l.state, l.sp_state + ((size_t) sp_set * SPEC_MAX + keep - 1) * sb, sb * sizeof(float), cudaMemcpyDeviceToDevice));
         }
         n_pos -= n_drop;
         hist.resize(n_pos);
@@ -2190,7 +2376,7 @@ struct Engine::Impl : Scratch {
         for (int k = 0; k < K; ++k) {                         // outputs, as if the sub-batches had run one by one
             const int off = sub(k);
             const bool last = k == K - 1;
-            hb_shift();
+            hb_shift(nB);
             trunk_out(1);
             head(nB, last ? logits_last : nullptr, logits_all, off);
             hist.resize(n_pos);
@@ -2204,7 +2390,7 @@ struct Engine::Impl : Scratch {
     }
     void forward(const int32_t * tokens, int B, float * logits_last, float * logits_all) {
         if (n_pos + B > opt.n_ctx) throw std::runtime_error("context full");
-        if (kv_elastic && n_pos + B + 1 > kv_cap) kv_resize(kv_level(n_pos + B + 1), std::max(n_pos, mtp_pos) + 1);
+        kv_need(n_pos + B + 1);
         const double t_start = now_ms();
         const double e0 = tm.expert_ms;
         const bool turbo = turbo_min && B >= turbo_min && !dump;
@@ -2219,7 +2405,7 @@ struct Engine::Impl : Scratch {
         const bool piped = !turbo && has_other && (pair || B > Bset || (B >= 32 && !dump && !profile));
         // the MTP head ran ahead on a token that is not the one coming now: its position is redone
         if (has_mtp && mtp_pos > n_pos && tokens[0] != mtp_ahead) mtp_pos = n_pos;
-        hb_shift();
+        hb_shift(B);
         if (!piped) {
             if (B > Bset) throw std::runtime_error("batch too large for one set");
             use(0);
@@ -2318,11 +2504,94 @@ struct Engine::Impl : Scratch {
         tm.dense_ms += (now_ms() - t_start) - (tm.expert_ms - e0);
     }
 
+    // One pass over tokens of several sequences: item i brings n tokens of its sequence (the next
+    // one and guesses for those behind it), all rows go through the layers together. The dense
+    // weights are read once for all of them; only the recurrent state and the attention cache are
+    // per sequence. logits: [sum of n][V], rows in item order. Afterwards, per sequence that
+    // carried guesses: seq_use(), reject().
+    std::vector<int32_t> mb_toks;
+    void decode_batch(const BatchItem * items, int n_items, float * logits) {
+        if (n_items == 1) {
+            seq_use(items[0].seq);
+            if (items[0].n > 1) decode_spec(items[0].tokens, items[0].n, logits);
+            else forward(items[0].tokens, 1, logits, nullptr);
+            return;
+        }
+        const double t_start = now_ms();
+        const double e0 = tm.expert_ms;
+        int B = 0, n_spec = 0;
+        for (int i = 0; i < n_items; ++i) {
+            const BatchItem & it = items[i];
+            if (it.n < 1 || it.n > 1 + SPEC_MAX) throw std::runtime_error("decode_batch: bad token count");
+            for (int k = 0; k < i; ++k) if (items[k].seq == it.seq) throw std::runtime_error("decode_batch: a sequence appears twice");
+            B += it.n; n_spec += it.n > 1;
+        }
+        if (B > std::min(Bset, 15)) throw std::runtime_error("decode_batch: too many tokens for one pass");
+        if (n_spec > n_sp || (n_spec && !has_mtp)) throw std::runtime_error("decode_batch: too many sequences with guesses");
+        for (int i = 0; i < n_items; ++i) {    // room first: this may move the sequences' cache ranges
+            seq_use(items[i].seq);
+            if (n_pos + items[i].n > opt.n_ctx) throw std::runtime_error("context full");
+            kv_need(n_pos + items[i].n + 1);
+        }
+        unlend();
+        segs.clear(); mb_toks.clear();
+        std::vector<Seg> sg;
+        int sp = 0;
+        for (int i = 0; i < n_items; ++i) {
+            const BatchItem & it = items[i];
+            seq_use(it.seq);
+            if (has_mtp && mtp_pos > n_pos && it.tokens[0] != mtp_ahead) mtp_pos = n_pos;
+            hb_shift(it.n);
+            sg.push_back({it.seq, (int) mb_toks.size(), it.n, n_pos, it.n > 1, it.n > 1 ? sp : 0});
+            if (it.n > 1) ++sp;
+            mb_toks.insert(mb_toks.end(), it.tokens, it.tokens + it.n);
+        }
+        use(0);
+        embed(mb_toks.data(), B, 0);
+        segs = sg;
+        try {
+            for (int il = 0; il < n_layer; ++il) {
+                Layer & l = layers[il];
+                if (l.n_ff_exp && moe_early) {
+                    layer_reads(l);
+                    std::future<double> fut = std::async(std::launch::async, moe_front(l, B, false));
+                    layer_mix(l);
+                    moe_shared(l, B);
+                    layer_moe_finish(l, fut.get());
+                } else if (l.n_ff_exp) {
+                    layer_mixer(l);
+                    const auto job = moe_front(l, B);
+                    layer_moe_finish(l, job());
+                } else {
+                    layer_mixer(l);
+                    if (l.n_ff) layer_dense_ffn(l);
+                }
+            }
+        } catch (...) { segs.clear(); throw; }
+        segs.clear();
+        read(hc_head_read, output_norm, cur, B);
+        if (has_mtp) for (const Seg & g : sg)
+            CU(cudaMemcpy(seqs[g.seq].hb + E, cur + (size_t) g.r0 * E, (size_t) g.n * E * sizeof(float), cudaMemcpyDeviceToDevice));
+        head(B, nullptr, logits, 0);
+        CU(cudaGetLastError());
+        for (const Seg & g : sg) {
+            seq_use(g.seq);
+            hist.resize(n_pos);
+            hist.insert(hist.end(), mb_toks.begin() + g.r0, mb_toks.begin() + g.r0 + g.n);
+            n_pos += g.n;
+            spec_B = g.n; sp_set = g.sp;
+        }
+        tm.tokens += B;
+        age_counts(B);
+        cache_token(B);
+        tm.dense_ms += (now_ms() - t_start) - (tm.expert_ms - e0);
+    }
+
     // logits_last: [V] of the final token; logits_all: [n][V]
     void decode(const int32_t * tokens, int n, float * logits_last, float * logits_all) {
         const int small = has_other ? 2 * Bset : Bset;      // the pipelined batch
         // room for the whole prompt at once; a conversation that is much shorter than the last one gives memory back
-        if (kv_elastic) kv_resize(kv_level(n_pos + n + 1), std::max(n_pos, mtp_pos) + 1);
+        kv_need(n_pos + n + 1, true);
         prompt_w = n > prompt_span ? (float) prompt_span / (float) n : 1.0f;
         prompt_fw = n > prompt_fspan ? (float) prompt_fspan / (float) n : 1.0f;
         int n_wide_tok = 0;
@@ -2350,12 +2619,6 @@ struct Engine::Impl : Scratch {
     int ck_pos = -1;
     void checkpoint() {
         const size_t cb = (size_t) gC * (gK - 1) * sizeof(float), sb = (size_t) gH * gV * gD * sizeof(float);
-        if (ck_conv.empty()) {
-            for (auto & l : layers) {
-                ck_conv.push_back(l.recr ? dalloc<float>(cb / sizeof(float)) : nullptr);
-                ck_state.push_back(l.recr ? dalloc<float>(sb / sizeof(float)) : nullptr);
-            }
-        }
         for (size_t i = 0; i < layers.size(); ++i) {
             if (!layers[i].recr) continue;
             CU(cudaMemcpy(ck_conv[i], layers[i].conv_state, cb, cudaMemcpyDeviceToDevice));
@@ -2378,6 +2641,7 @@ struct Engine::Impl : Scratch {
         n_pos = ck_pos;
         hist.resize(n_pos);
         if (has_mtp && n_pos > 0) {
+            hbuf = seqs[bound].hb;
             CU(cudaMemcpy(hbuf, ck_h, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));
             hb_first = n_pos - 1;
             mtp_pos = std::min(mtp_pos, n_pos);
@@ -2387,7 +2651,7 @@ struct Engine::Impl : Scratch {
 
     void reset() {
         ck_pos = -1;
-        hist.clear(); mtp_pos = 0; hb_first = -1;
+        hist.clear(); mtp_pos = 0; hb_first = -1; hbuf = seqs[bound].hb; mtp_ahead = -1;
         n_pos = 0;
         for (auto & l : layers) {
             if (l.recr) {
@@ -2421,6 +2685,12 @@ void Engine::decode(int32_t token, float * logits) { p_->decode(&token, 1, logit
 void Engine::decode(const int32_t * tokens, int n, float * logits_last, float * logits_all) {
     p_->decode(tokens, n, logits_last, logits_all);
 }
+int Engine::n_seq() const { return (int) p_->seqs.size(); }
+int Engine::seq() const { return p_->bound; }
+void Engine::seq_use(int s) { p_->seq_use(s); }
+void Engine::seq_release() { p_->seq_release(); }
+int Engine::spec_sets() const { return p_->has_mtp ? p_->n_sp : 0; }
+void Engine::decode_batch(const BatchItem * items, int n_items, float * logits) { p_->decode_batch(items, n_items, logits); }
 void Engine::set_dump_layers(bool on) { p_->dump = on; }
 const std::vector<std::vector<float>> & Engine::layer_dumps() const { return p_->dumps; }
 const Timings & Engine::timings() const { return p_->tm; }

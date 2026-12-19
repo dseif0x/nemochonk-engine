@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,7 +21,7 @@ int main(int argc, char ** argv) {
     std::string tokens_arg, dump_logits, dump_layers, prompts_file;
     int n_gen = 0;
     size_t n_batch = 0;
-    bool spec = false;
+    bool spec = false, batch_test = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(1); } return argv[++i]; };
@@ -45,6 +46,8 @@ int main(int argc, char ** argv) {
         else if (a == "--ablate") opt.ablate_file = next();
         else if (a == "--ablate-scale") opt.ablate_scale = (float) atof(next().c_str());
         else if (a == "--prompts-file") prompts_file = next();
+        else if (a == "--parallel") opt.n_parallel = atoi(next().c_str());
+        else if (a == "--batch-test") batch_test = true;
         else if (a == "--hot-file") opt.hot_file = next();
         else if (a == "--down-file") opt.down_file = next();
         else if (a == "--gen") n_gen = atoi(next().c_str());
@@ -107,6 +110,110 @@ int main(int argc, char ** argv) {
         std::stringstream ss(tokens_arg);
         std::string t;
         while (std::getline(ss, t, ',')) if (!t.empty()) tokens.push_back(atoi(t.c_str()));
+    }
+    if (batch_test) {
+        // --parallel N sequences, each with a different part of the prompt, generate greedily:
+        // one after the other on their own, then all in one pass per token; same tokens expected.
+        try {
+            nc::Engine eng(opt);
+            const int N = eng.n_seq(), V = eng.n_vocab(), G = std::max(1, n_gen);
+            std::vector<float> lg((size_t) 15 * V), one(V);
+            const auto amax = [&](const float * l) { return (int32_t) (std::max_element(l, l + V) - l); };
+            std::vector<std::vector<int32_t>> prompt(N), ref(N), got(N);
+            const int KEEP = 24;                 // logits of the first steps, to compare
+            std::vector<std::vector<float>> ref_lg(N);
+            std::vector<double> err(N); std::vector<int> err_n(N);
+            const auto cmp = [&](int k, size_t step, const float * l) {      // logits after token `step` of sequence k
+                if (step >= (size_t) KEEP || step >= got[k].size() || !std::equal(got[k].begin(), got[k].begin() + step + 1, ref[k].begin())) return;
+                const float * r = ref_lg[k].data() + step * V;
+                double d = 0, n = 0;
+                for (int i = 0; i < V; ++i) { d += (double) (l[i] - r[i]) * (l[i] - r[i]); n += (double) r[i] * r[i]; }
+                err[k] = std::max(err[k], std::sqrt(d / n)); ++err_n[k];
+            };
+            for (int k = 0; k < N; ++k) {
+                const size_t len = std::max<size_t>(8, tokens.size() * (N - k) / N), off = k == 0 ? 0 : std::min<size_t>(tokens.size() - len, k * 7);
+                prompt[k].assign(tokens.begin() + off, tokens.begin() + off + len);
+                prompt[k][0] = tokens[0];
+            }
+            const auto prefill = [&](int k) { eng.seq_use(k); eng.reset(); eng.decode(prompt[k].data(), (int) prompt[k].size(), one.data()); return amax(one.data()); };
+            double t0 = now_ms(), t_ref = 0;
+            for (int k = 0; k < N; ++k) {
+                int32_t next = prefill(k);
+                const double g0 = now_ms();
+                for (int i = 0; i < G; ++i) {
+                    ref[k].push_back(next); eng.decode(next, one.data()); next = amax(one.data());
+                    if (i < KEEP) ref_lg[k].insert(ref_lg[k].end(), one.begin(), one.end());
+                }
+                t_ref += now_ms() - g0;
+            }
+            fprintf(stderr, "one after the other: %d x %d tokens, %.1f tok/s (prompts and all: %.1f s)\n", N, G, N * G * 1000.0 / t_ref, (now_ms() - t0) / 1000);
+            for (int mode = 0; mode < (spec ? 2 : 1); ++mode) {
+                std::vector<int32_t> next(N);
+                for (int k = 0; k < N; ++k) { next[k] = prefill(k); got[k].clear(); err[k] = 0; err_n[k] = 0; }
+                const double g0 = now_ms();
+                int n_pass = 0, n_draft = 0, n_acc = 0;
+                std::vector<nc::BatchItem> items;
+                std::vector<int32_t> toks((size_t) N * 3);
+                for (;;) {
+                    items.clear();
+                    int n_specs = 0;
+                    for (int k = 0; k < N; ++k) {
+                        if ((int) got[k].size() >= G) continue;
+                        int32_t * t = toks.data() + (size_t) k * 3;
+                        t[0] = next[k];
+                        int ng = 0;
+                        if (mode == 1 && n_specs < eng.spec_sets() && (int) got[k].size() + 3 <= G) {
+                            eng.seq_use(k);
+                            ng = eng.draft_plan(next[k], t + 1);
+                            if (ng) ++n_specs;
+                        }
+                        items.push_back({k, t, 1 + ng});
+                    }
+                    if (items.empty()) break;
+                    if (getenv("NC_BT_SOLO")) {       // baseline: the same loop, one sequence per pass
+                        size_t r = 0;
+                        for (const nc::BatchItem & it : items) { eng.decode_batch(&it, 1, lg.data() + r * V); r += it.n; }
+                    } else
+                    eng.decode_batch(items.data(), (int) items.size(), lg.data());
+                    ++n_pass;
+                    size_t row = 0;
+                    for (const nc::BatchItem & it : items) {
+                        const int k = it.seq, ng = it.n - 1;
+                        got[k].push_back(it.tokens[0]);
+                        cmp(k, got[k].size() - 1, lg.data() + row * V);
+                        int acc = 0;
+                        int32_t t = amax(lg.data() + row * V);
+                        while (acc < ng && t == it.tokens[1 + acc]) {
+                            got[k].push_back(t); ++acc;
+                            cmp(k, got[k].size() - 1, lg.data() + (row + acc) * V);
+                            t = amax(lg.data() + (row + acc) * V);
+                        }
+                        if (acc < ng) { eng.seq_use(k); eng.reject(ng - acc); }
+                        n_draft += ng; n_acc += acc;
+                        next[k] = t;
+                        row += it.n;
+                    }
+                }
+                const double ms = now_ms() - g0;
+                size_t total = 0; int same = 0;
+                for (int k = 0; k < N; ++k) {
+                    got[k].resize(std::min<size_t>(got[k].size(), G));
+                    total += got[k].size();
+                    size_t eq = 0;
+                    while (eq < got[k].size() && got[k][eq] == ref[k][eq]) ++eq;
+                    same += eq == got[k].size();
+                    fprintf(stderr, "  sequence %d (prompt %zu): %zu of %zu tokens as on its own; logits of %d steps differ by at most %.1e\n", k, prompt[k].size(), eq, got[k].size(), err_n[k], err[k]);
+                }
+                fprintf(stderr, "%s: %zu tokens in %d passes, %.1f tok/s in total, %.1f per sequence", mode ? "in one pass, with guesses" : "in one pass", total, n_pass,
+                        total * 1000.0 / ms, total * 1000.0 / ms / N);
+                if (mode) fprintf(stderr, ", guesses accepted %d of %d", n_acc, n_draft);
+                fprintf(stderr, "; %d of %d sequences identical\n", same, N);
+            }
+        } catch (const std::exception & e) {
+            fprintf(stderr, "error: %s\n", e.what());
+            return 1;
+        }
+        return 0;
     }
     try {
         nc::Engine eng(opt);
