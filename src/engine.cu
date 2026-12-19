@@ -233,13 +233,17 @@ struct Engine::Impl : Scratch {
     bool profile = getenv("NC_PROFILE") != nullptr;
     double prof_t = 0;
     uint64_t prof_tok0 = 0;
-    std::vector<std::pair<std::string, double>> prof_acc;
+    struct ProfRow { std::string first; double second, bytes; };
+    std::vector<ProfRow> prof_acc;
+    double prof_bytes = 0;                     // weight bytes read since the last stamp
+    bool prof_gen = false;
     void prof(const char * name) {
         if (!profile) return;
         cudaDeviceSynchronize();
-        const double t = now_ms();
-        for (auto & p : prof_acc) if (p.first == name) { p.second += t - prof_t; prof_t = t; return; }
-        prof_acc.emplace_back(name, t - prof_t); prof_t = t;
+        const double t = now_ms(), by = prof_bytes;
+        prof_bytes = 0;
+        for (auto & p : prof_acc) if (p.first == name) { p.second += t - prof_t; p.bytes += by; prof_t = t; return; }
+        prof_acc.push_back({name, t - prof_t, by}); prof_t = t;
     }
     Impl(const EngineOptions & o) : opt(o), gg(o.model_path), pool(std::max(0, o.n_threads - 1)) {
         load();
@@ -267,7 +271,12 @@ struct Engine::Impl : Scratch {
         if (up_bytes && getenv("NC_PROFILE"))
             fprintf(stderr, "uploader: %.1f GB, RAM copy %.2f s (%.1f GB/s), to GPU %.2f s (%.1f GB/s), waited for the GPU %.2f s; GPU waited for uploads %.2f s\n",
                     up_bytes / 1e9, up_copy / 1e3, up_bytes / 1e6 / up_copy, up_h2d / 1e3, up_bytes / 1e6 / up_h2d, up_wait / 1e3, up_main_wait / 1e3);
-        for (auto & p : prof_acc) fprintf(stderr, "  %-14s %7.3f ms/token\n", p.first.c_str(), p.second / std::max<uint64_t>(1, tm.tokens - prof_tok0));
+        for (auto & p : prof_acc) {          // weights read per stage: 470 GB/s is what this card's memory delivers
+            const double n = (double) std::max<uint64_t>(1, tm.tokens - prof_tok0);
+            fprintf(stderr, "  %-14s %7.3f ms/token  %7.1f MB of weights", p.first.c_str(), p.second / n, p.bytes / n / 1e6);
+            if (p.bytes > 0) fprintf(stderr, "  %4.0f GB/s", p.bytes / 1e6 / p.second);
+            fprintf(stderr, "\n");
+        }
         if (!getenv("NC_EXPERT_STATS") || xc_count.empty()) return;
         std::vector<float> u(xc_count);
         std::sort(u.begin(), u.end(), std::greater<float>());
@@ -968,17 +977,22 @@ struct Engine::Impl : Scratch {
 
     // ---- kernel launch helpers
     bool fake_hits = getenv("NC_FAKE_HITS") != nullptr;   // every expert call counts as cached (GPU-only cost)
-    int mm_nr = getenv("NC_MM_NR") ? atoi(getenv("NC_MM_NR")) : 2;   // rows per warp in the FP8 matmul
+    int mm_nr = getenv("NC_MM_NR") ? atoi(getenv("NC_MM_NR")) : 0;   // rows per warp in the FP8 matmul (0: by batch)
+    int mm_bd = getenv("NC_MM_BD") ? atoi(getenv("NC_MM_BD")) : 0;   // threads per block there (0: by batch)
     // y[t] = W x[t] for B tokens (rows of x: xs apart, rows of y: ys apart)
     template <int NB> void mm_part(const Mat & m, const float * x, int xs, float * y, int ys, int groups) {
         const dim3 grid((m.rows + 7) / 8, groups);
         if (m.type == T_FP8) {
-            const dim3 g4((m.rows + 8 * mm_nr - 1) / (8 * mm_nr), groups);
+            // one token: a warp per row and per block reads fastest (the launch winds up and down quicker);
+            // several tokens: two rows per warp, so that a loaded activation feeds two products
+            const int nr = mm_nr ? mm_nr : NB == 1 ? 1 : 2, bd = mm_bd ? mm_bd : NB == 1 ? 32 : 256;
+            const int wpb = bd / 32;
+            const dim3 g4((m.rows + wpb * nr - 1) / (wpb * nr), groups);
             const uint8_t * w = (const uint8_t *) m.p;
-            switch (mm_nr) {
-                case 1:  k_mm_fp8<1, NB><<<g4, 256>>>(w, m.ex, x, xs, y, ys, m.rows, m.cols); break;
-                case 2:  k_mm_fp8<2, NB><<<g4, 256>>>(w, m.ex, x, xs, y, ys, m.rows, m.cols); break;
-                default: k_mm_fp8<4, NB><<<g4, 256>>>(w, m.ex, x, xs, y, ys, m.rows, m.cols); break;
+            switch (nr) {
+                case 1:  k_mm_fp8<1, NB><<<g4, bd>>>(w, m.ex, x, xs, y, ys, m.rows, m.cols); break;
+                case 2:  k_mm_fp8<2, NB><<<g4, bd>>>(w, m.ex, x, xs, y, ys, m.rows, m.cols); break;
+                default: k_mm_fp8<4, NB><<<g4, bd>>>(w, m.ex, x, xs, y, ys, m.rows, m.cols); break;
             }
         } else if (m.type == T_BF16) {
             k_mm_bf16<NB><<<grid, 256>>>((const uint16_t *) m.p, x, xs, y, ys, m.rows, m.cols, ref_round);
@@ -1036,6 +1050,7 @@ struct Engine::Impl : Scratch {
 
     void mm(const Mat & m, const float * x, int xs, float * y, int ys, int B) {
         if (mm_gemm(m, x, xs, y, ys, B)) return;
+        if (profile) prof_bytes += (double) m.rows * m.cols * (m.type == T_FP8 ? 1.03125 : m.type == T_BF16 ? 2 : 4);
         int t = 0;
         if (B == 3) { mm_part<3>(m, x, xs, y, ys, 1); return; }   // one read of the matrix for a pass with two guesses
         if (int g = (B - t) / 8) { mm_part<8>(m, x + (size_t) t * xs, xs, y + (size_t) t * ys, ys, g); t += g * 8; }
@@ -1277,6 +1292,11 @@ struct Engine::Impl : Scratch {
             if (g_cnt[1]) k_mxfp4_mm<4, 4><<<g_cnt[1] * w4, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[1], x, xi, xs, y, rows, nblk, cl, wg);
             if (g_cnt[2]) k_mxfp4_mm<4, 2><<<g_cnt[2] * w4, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[2], x, xi, xs, y, rows, nblk, cl, wg);
             if (g_cnt[3]) k_mxfp4_mm<4, 1><<<g_cnt[3] * w4, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[3], x, xi, xs, y, rows, nblk, cl, wg);
+        }
+        if (profile) {                               // each expert of the pass is read once
+            int n_exp = 0;
+            for (int i = 0; i < n_hit; ++i) n_exp += i == 0 || hits[i].e != hits[i - 1].e;
+            prof_bytes += (double) n_exp * xc_slot_bytes;
         }
         prof("moe gpu exp");
 
@@ -1982,6 +2002,9 @@ struct Engine::Impl : Scratch {
         const bool turbo = turbo_min && B >= turbo_min && !dump;
         if (turbo) { forward_wide(tokens, B, logits_last, logits_all); return; }
         unlend();
+        if (profile && B <= 1 + SPEC_MAX && !prof_gen) {      // the profile covers generation only
+            prof_gen = true; cudaDeviceSynchronize(); prof_acc.clear(); prof_tok0 = tm.tokens; prof_t = now_ms();
+        }
         // a speculative pair also runs as two halves of one token: the guess's GPU work overlaps
         // the CPU experts of the token before it
         const bool pair = save_mid && B == 2 && spec_pipe && has_other && !dump;
@@ -2052,6 +2075,7 @@ struct Engine::Impl : Scratch {
             head(B - nA, logits_last, logits_all, nA);
         }
         if (!logits_last && !logits_all) CU(cudaDeviceSynchronize());
+        CU(cudaGetLastError());            // a kernel that could not be launched does not report it on its own
         hist.resize(n_pos);
         hist.insert(hist.end(), tokens, tokens + B);
         n_pos += B;
