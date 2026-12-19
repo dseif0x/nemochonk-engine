@@ -224,7 +224,7 @@ longest; when all slots are busy it waits.
 The next tokens of all requests that are generating go through the model in
 one pass: every matrix product that reads weights runs once for all of them,
 only the two mixers (recurrent step, attention) go sequence by sequence. A
-pass with 4 requests takes about 36 ms instead of 4 x 13.
+pass with 4 requests takes about 36 ms instead of 4 x 16.
 
 | requests generating | tok/s each | tok/s together |
 |---|---|---|
@@ -275,6 +275,9 @@ timing only, wrong output), `NC_TRACE=file` (expert use per pass, for
 `tools/cache_sim.py`). The tuning knobs (`NC_XC_*`, `NC_SPEC_*`, `NC_DRAFT_N`,
 `NC_MM_*`, `NC_TURBO_MIN`, `NC_GEMM_MIN_B`, `NC_KV_STATIC`) are the `getenv` calls
 in `src/engine.cu`, each with its default and a comment.
+
+`--parallel N --batch-test` runs N sequences (different parts of the token file) one
+after the other and then in one pass, compares tokens and logits and prints both speeds.
 
 ## Correctness
 
