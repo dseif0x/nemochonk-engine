@@ -1,4 +1,4 @@
-// nc-server: OpenAI-compatible HTTP server around the engine. One request at a time.
+// nc-server: OpenAI-compatible HTTP server around the engine. --parallel N requests at a time.
 #include "chat.hpp"
 #include "engine.hpp"
 #include "gguf.hpp"
@@ -12,6 +12,9 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
+#include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <random>
@@ -59,39 +62,38 @@ struct GenResult {
 
 class Session {
 public:
-    Session(const nc::EngineOptions & opt, bool spec) : eng_(opt), tok_(eng_.gguf()), logits_(eng_.n_vocab()), spec_(spec) {}
+    Session(const nc::EngineOptions & opt, bool spec) : eng_(opt), tok_(eng_.gguf()), spec_(spec), slots_(eng_.n_seq()), rows_((size_t) MAX_ROWS * eng_.n_vocab()) {
+        if (const char * e = getenv("NC_SPEC_SEQS")) spec_seqs_ = atoi(e);
+        if (const char * e = getenv("NC_BATCH_WAIT_MS")) wait_ms_ = atof(e);
+        if (const char * e = getenv("NC_SLOT_IDLE_S")) idle_s_ = atof(e);
+    }
 
     const nc::Tokenizer & tok() const { return tok_; }
     int n_ctx() const { return eng_.n_ctx(); }
+    int n_slots() const { return (int) slots_.size(); }
 
     // Runs one generation. on_delta(content, reasoning) is called with new text and returns
     // false to abort (client gone). Tool calls arrive in the result.
+    //
+    // Several requests run at once, each in its own slot (a sequence of the engine, which keeps
+    // its conversation for the next request). A prompt is read by the request's own thread; the
+    // next tokens of all requests that are generating go through the engine in one pass (step()).
     GenResult generate(const GenRequest & rq, const std::function<bool(const std::string &, const std::string &)> & on_delta) {
-        std::lock_guard<std::mutex> lk(mu_);
         GenResult out;
         const int n_prompt = (int) rq.prompt.size();
         if (n_prompt + 8 > eng_.n_ctx())
             throw HttpError{400, "the prompt has " + std::to_string(n_prompt) + " tokens, the context holds " + std::to_string(eng_.n_ctx())};
+        const int V = eng_.n_vocab();
+        const int si = slot_acquire(rq.prompt);
+        struct Leave {
+            Session & s; int si; bool gen = false;
+            ~Leave() { if (gen) s.gen_leave(); s.slot_release(si); }
+        } leave{*this, si};
+        Slot & sl = slots_[si];
+        std::vector<float> logits(V), spec_l;
 
-        // reuse what the engine already holds: the whole state if the prompt extends it,
-        // else the checkpoint taken at the end of the previous prompt
-        size_t lcp = 0;
-        while (lcp < ctx_.size() && lcp < rq.prompt.size() && ctx_[lcp] == rq.prompt[lcp]) ++lcp;
         const double t0 = now_ms();
-        if (lcp == ctx_.size() && lcp < rq.prompt.size()) {
-            // extends the current state
-        } else if (eng_.checkpoint_pos() > 0 && (int) lcp >= eng_.checkpoint_pos() && eng_.checkpoint_pos() < n_prompt) {
-            eng_.rollback();
-            ctx_.resize(eng_.checkpoint_pos());
-        } else {
-            eng_.reset();
-            ctx_.clear();
-        }
-        out.cached_n = (int) ctx_.size();
-        out.prompt_n = n_prompt;
-        eng_.decode(rq.prompt.data() + ctx_.size(), n_prompt - (int) ctx_.size(), logits_.data());
-        ctx_ = rq.prompt;
-        eng_.checkpoint();
+        prefill(sl, si, rq.prompt, logits.data(), out);
         const double t1 = now_ms();
         out.prompt_ms = t1 - t0;
 
@@ -105,13 +107,14 @@ public:
         bool stopped = false, aborted = false;
         out.finish = "length";
         // `next` is the token to emit; with speculation it may already be in the engine
-        // (an accepted guess), then logits_ are the ones after it.
+        // (an accepted guess), then `logits` are the ones after it.
         const bool spec = spec_ && eng_.has_mtp();
-        int32_t next = sampler.sample(logits_.data(), (int) logits_.size());
+        int32_t next = sampler.sample(logits.data(), V);
         bool next_decoded = false;         // `next` is an accepted guess: already in the engine
         std::vector<int32_t> accepted;     // more accepted guesses behind it
         int32_t follow = -1;               // the token after them (not decoded yet)
-        const int V = (int) logits_.size();
+        gen_enter();
+        leave.gen = true;
         for (int i = 0;; ++i) {
             if (next == tok_.eos()) { out.finish = "stop"; break; }
             if (i >= budget) break;
@@ -126,28 +129,41 @@ public:
                 continue;
             }
             int32_t toks[3] = {next, -1, -1};
-            const int ng = spec ? eng_.draft_plan(next, toks + 1) : 0;
+            int ng = 0;
+            if (spec && may_draft()) {     // guesses only pay while few requests share the pass
+                std::lock_guard<std::mutex> el(eng_mu_);
+                eng_.seq_use(si);
+                ng = eng_.draft_plan(next, toks + 1);
+            }
             if (ng > 0) {
                 // `next` and the head's guesses for the tokens after it go through the trunk in one pass
-                spec_l1_.resize((size_t) 3 * V);
-                eng_.decode_spec(toks, ng + 1, spec_l1_.data());
-                ctx_.push_back(next);
+                spec_l.resize((size_t) 3 * V);
+                Step st{si, toks, ng + 1, spec_l.data()};
+                step(st);
+                ng = st.rows - 1;          // the pass may have had no room for the guesses
+                sl.ctx.push_back(next);
                 out.drafted_n += ng;
                 int k = 0;
-                int32_t t = sampler.sample(spec_l1_.data(), V);
+                int32_t t = sampler.sample(spec_l.data(), V);
                 while (k < ng && t == toks[1 + k]) {
-                    ctx_.push_back(t); accepted.push_back(t); ++out.accepted_n; ++k;
-                    t = sampler.sample(spec_l1_.data() + (size_t) k * V, V);
+                    sl.ctx.push_back(t); accepted.push_back(t); ++out.accepted_n; ++k;
+                    t = sampler.sample(spec_l.data() + (size_t) k * V, V);
                 }
-                if (k < ng) eng_.reject(ng - k);
+                if (k < ng) {
+                    std::lock_guard<std::mutex> el(eng_mu_);
+                    eng_.seq_use(si);
+                    eng_.reject(ng - k);
+                }
+                if (st.counted) verified();
                 follow = t;
                 if (!accepted.empty()) { next = accepted.front(); accepted.erase(accepted.begin()); next_decoded = true; }
                 else next = follow;
                 continue;
             }
-            eng_.decode(next, logits_.data());
-            ctx_.push_back(next);
-            next = sampler.sample(logits_.data(), V);
+            Step st{si, toks, 1, logits.data()};
+            step(st);
+            sl.ctx.push_back(next);
+            next = sampler.sample(logits.data(), V);
         }
         if (!aborted && !stopped) {
             std::string c, r;
@@ -157,16 +173,239 @@ public:
         out.calls = parser.tool_calls();
         if (!out.calls.empty() && out.finish == "stop") out.finish = "tool_calls";
         out.predicted_ms = now_ms() - t1;
-        const nc::Timings & tm = eng_.timings();
-        fprintf(stderr, "request: prompt %d tokens (%d cached) in %.2f s, generated %d in %.2f s (%.1f tok/s), guesses accepted %d/%d, experts on GPU %.0f %%\n",
-                out.prompt_n, out.cached_n, out.prompt_ms / 1000, out.predicted_n, out.predicted_ms / 1000,
-                out.predicted_n * 1000.0 / std::max(1.0, out.predicted_ms), out.accepted_n, out.drafted_n,
-                100.0 * (tm.expert_hits - last_hits_) / std::max<uint64_t>(1, tm.expert_calls - last_calls_));
-        last_hits_ = tm.expert_hits; last_calls_ = tm.expert_calls;
+        {
+            std::lock_guard<std::mutex> el(eng_mu_);
+            const nc::Timings & tm = eng_.timings();
+            fprintf(stderr, "request: slot %d, prompt %d tokens (%d cached) in %.2f s, generated %d in %.2f s (%.1f tok/s), guesses accepted %d/%d, experts on GPU %.0f %%\n",
+                    si, out.prompt_n, out.cached_n, out.prompt_ms / 1000, out.predicted_n, out.predicted_ms / 1000,
+                    out.predicted_n * 1000.0 / std::max(1.0, out.predicted_ms), out.accepted_n, out.drafted_n,
+                    100.0 * (tm.expert_hits - last_hits_) / std::max<uint64_t>(1, tm.expert_calls - last_calls_));
+            last_hits_ = tm.expert_hits; last_calls_ = tm.expert_calls;
+            if (getenv("NC_BATCH_STATS") && st_n_ > 0) {
+                fprintf(stderr, "  passes: %d with %.2f requests each; per pass: engine %.1f ms, waiting for the engine %.1f ms, between passes %.1f ms\n",
+                        st_n_, (double) st_rows_ / st_n_, st_eng_ / st_n_, st_lock_ / st_n_, st_gap_ / st_n_);
+                st_n_ = 0; st_rows_ = 0; st_eng_ = st_lock_ = st_gap_ = 0;
+            }
+        }
         return out;
     }
 
 private:
+    // ---- slots
+    struct Slot {
+        std::vector<int32_t> ctx;    // the tokens its engine state stands for (changed only by the request that holds it)
+        int ck = 0;                  // where its checkpoint is (the end of the last prompt)
+        bool busy = false;
+        double last_used = 0;
+    };
+    // what of the slot's state a prompt can take over
+    static int reuse(const Slot & sl, const std::vector<int32_t> & prompt) {
+        size_t lcp = 0;
+        while (lcp < sl.ctx.size() && lcp < prompt.size() && sl.ctx[lcp] == prompt[lcp]) ++lcp;
+        if (lcp == sl.ctx.size() && lcp < prompt.size()) return (int) lcp;                  // extends it
+        if (sl.ck > 0 && (int) lcp >= sl.ck && sl.ck < (int) prompt.size()) return sl.ck;     // back to the checkpoint
+        return 0;
+    }
+    // A free slot: the one whose conversation the prompt continues, else an empty one, else
+    // the one that was idle longest. Waits while all are busy.
+    int slot_acquire(const std::vector<int32_t> & prompt) {
+        std::unique_lock<std::mutex> lk(sm_);
+        for (;;) {
+            int best = -1, best_reuse = -1;
+            for (int i = 0; i < (int) slots_.size(); ++i) {
+                const Slot & sl = slots_[i];
+                if (sl.busy) continue;
+                const int ru = reuse(sl, prompt);
+                bool better = best < 0 || ru > best_reuse;
+                if (!better && ru == best_reuse && ru == 0) {
+                    const Slot & b = slots_[best];
+                    better = (sl.ctx.empty() && !b.ctx.empty()) || (sl.ctx.empty() == b.ctx.empty() && sl.last_used < b.last_used);
+                }
+                if (better) { best = i; best_reuse = ru; }
+            }
+            if (best >= 0) { slots_[best].busy = true; return best; }
+            scv_.wait(lk);
+        }
+    }
+    void slot_release(int si) {
+        { std::lock_guard<std::mutex> lk(sm_); slots_[si].busy = false; slots_[si].last_used = now_ms(); }
+        scv_.notify_one();
+    }
+    // An idle slot gives its conversation up (its attention cache is VRAM the experts could use).
+    // Call with eng_mu_ held. older_ms: only slots idle for that long.
+    bool evict_idle(double older_ms) {
+        int victim = -1;
+        {
+            std::lock_guard<std::mutex> lk(sm_);
+            const double now = now_ms();
+            for (int i = 0; i < (int) slots_.size(); ++i) {
+                const Slot & sl = slots_[i];
+                if (sl.busy || sl.ctx.empty() || now - sl.last_used < older_ms) continue;
+                if (victim < 0 || sl.last_used < slots_[victim].last_used) victim = i;
+            }
+            if (victim < 0) return false;
+            slots_[victim].busy = true;       // nobody takes it meanwhile
+        }
+        eng_.seq_use(victim);
+        eng_.seq_release();
+        {
+            std::lock_guard<std::mutex> lk(sm_);
+            slots_[victim].ctx.clear(); slots_[victim].ck = 0; slots_[victim].busy = false;
+        }
+        scv_.notify_one();
+        return true;
+    }
+    static bool pool_full(const std::exception & e) { return std::string(e.what()).rfind("context full: the conversations", 0) == 0; }
+
+    // Reads the prompt into the slot (reusing what the slot holds) and leaves the logits after it.
+    void prefill(Slot & sl, int si, const std::vector<int32_t> & prompt, float * logits, GenResult & out) {
+        const int n_prompt = (int) prompt.size();
+        {
+            std::lock_guard<std::mutex> el(eng_mu_);
+            if (slots_.size() > 1) while (evict_idle(idle_s_ * 1000)) {}
+            eng_.seq_use(si);
+            // reuse what the engine already holds: the whole state if the prompt extends it,
+            // else the checkpoint taken at the end of the previous prompt
+            size_t lcp = 0;
+            while (lcp < sl.ctx.size() && lcp < prompt.size() && sl.ctx[lcp] == prompt[lcp]) ++lcp;
+            if (lcp == sl.ctx.size() && lcp < prompt.size()) {
+                // extends the current state
+            } else if (eng_.checkpoint_pos() > 0 && (int) lcp >= eng_.checkpoint_pos() && eng_.checkpoint_pos() < n_prompt) {
+                eng_.rollback();
+                sl.ctx.resize(eng_.checkpoint_pos());
+            } else {
+                eng_.reset();
+                sl.ctx.clear();
+            }
+        }
+        out.cached_n = (int) sl.ctx.size();
+        out.prompt_n = n_prompt;
+        while ((int) sl.ctx.size() < n_prompt) {
+            const size_t done = sl.ctx.size();
+            size_t n = prompt.size() - done;
+            // while others generate, a long prompt goes in pieces and they get passes in between
+            if (generating() > 0 && n > (size_t) PIECE + 1024) n = PIECE;
+            {
+                std::lock_guard<std::mutex> el(eng_mu_);
+                eng_.seq_use(si);
+                for (;;) {
+                    try { eng_.decode(prompt.data() + done, (int) n, logits); break; }
+                    catch (const std::exception & e) {
+                        if (!pool_full(e) || !evict_idle(0)) throw HttpError{pool_full(e) ? 503 : 500, e.what()};
+                        eng_.seq_use(si);
+                    }
+                }
+            }
+            sl.ctx.insert(sl.ctx.end(), prompt.begin() + done, prompt.begin() + done + n);
+            if ((int) sl.ctx.size() < n_prompt) yield_to_batch();
+        }
+        std::lock_guard<std::mutex> el(eng_mu_);
+        eng_.seq_use(si);
+        eng_.checkpoint();
+        sl.ck = n_prompt;
+    }
+
+    // ---- the pass that all generating requests share
+    struct Step {
+        int slot; const int32_t * toks; int n; float * out;      // n tokens of the slot (the next one and guesses), logits [n][V]
+        int rows = 0;                // rows of `out` that were computed (1 if the guesses had to stay out)
+        bool done = false, counted = false;
+        int status = 0; std::string err;
+    };
+    static constexpr int MAX_ROWS = 15, PIECE = 4096;
+    void gen_enter() { std::lock_guard<std::mutex> lk(bm_); ++n_gen_; }
+    void gen_leave() { { std::lock_guard<std::mutex> lk(bm_); --n_gen_; } bcv_.notify_all(); }
+    int generating() { std::lock_guard<std::mutex> lk(bm_); return n_gen_; }
+    bool may_draft() { std::lock_guard<std::mutex> lk(bm_); return n_gen_ <= spec_seqs_; }
+    void verified() { { std::lock_guard<std::mutex> lk(bm_); --n_unverified_; } bcv_.notify_all(); }
+    void yield_to_batch() {
+        std::unique_lock<std::mutex> lk(bm_);
+        if (n_gen_ == 0) return;
+        const uint64_t b = batches_;
+        bcv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return batches_ != b || n_gen_ == 0; });
+    }
+    // Hands the request's next tokens to the shared pass and waits for their logits. The pass
+    // starts when every generating request has handed in its tokens (or after wait_ms_, for
+    // those busy with a slow client); whichever waiting thread sees that first runs it.
+    void step(Step & st) {
+        std::unique_lock<std::mutex> lk(bm_);
+        if (pend_.empty()) first_ms_ = now_ms();
+        pend_.push_back(&st);
+        bcv_.notify_all();
+        while (!st.done) {
+            const bool mine = std::find(pend_.begin(), pend_.end(), &st) != pend_.end();
+            const bool all = (int) pend_.size() >= n_gen_;
+            const double left = wait_ms_ - (now_ms() - first_ms_);
+            // (a request that has not checked its guesses yet still needs its saved state: no pass before it has)
+            if (!running_ && mine && (all || left <= 0) && n_unverified_ == 0) {
+                running_ = true;
+                std::vector<Step *> batch;
+                int rows = 0;
+                while (!pend_.empty() && rows + pend_.front()->n <= MAX_ROWS) { rows += pend_.front()->n; batch.push_back(pend_.front()); pend_.erase(pend_.begin()); }
+                if (!pend_.empty()) first_ms_ = now_ms();
+                lk.unlock();
+                run_batch(batch);
+                lk.lock();
+                running_ = false;
+                ++batches_;
+                first_ms_ = now_ms();      // those that came during the pass wait for its requests' next tokens
+                for (Step * b : batch) {
+                    if (b->err.empty() && b->rows > 1) { b->counted = true; ++n_unverified_; }
+                    b->done = true;
+                }
+                bcv_.notify_all();
+            } else if (running_ || all || left <= 0 || !mine) bcv_.wait(lk);
+            else bcv_.wait_for(lk, std::chrono::microseconds((long) (left * 1000) + 100));
+        }
+        lk.unlock();
+        if (!st.err.empty()) throw HttpError{st.status, st.err};
+    }
+    void run_one(Step & b) {
+        try {
+            for (;;) {
+                try {
+                    const nc::BatchItem it{b.slot, b.toks, b.rows};
+                    eng_.decode_batch(&it, 1, b.out);
+                    return;
+                } catch (const std::exception & e) {
+                    if (!pool_full(e) || !evict_idle(0)) throw;
+                }
+            }
+        } catch (const std::exception & e) { b.err = e.what(); b.status = pool_full(e) ? 503 : 500; }
+    }
+    void run_batch(std::vector<Step *> & batch) {
+        const double tw = now_ms();
+        std::lock_guard<std::mutex> el(eng_mu_);
+        const double tb = now_ms();
+        struct Stat { Session & s; double tw, tb; size_t n; ~Stat() {
+            const double te = now_ms();
+            if (s.st_end_ > 0) s.st_gap_ += tw - s.st_end_;
+            s.st_lock_ += tb - tw; s.st_eng_ += te - tb; s.st_rows_ += n; ++s.st_n_; s.st_end_ = te;
+        } } stat{*this, tw, tb, batch.size()};
+        int sets = eng_.spec_sets();
+        for (Step * b : batch) {               // guesses go along while the engine has room for their saved states
+            b->rows = b->n;
+            if (b->n > 1 && (sets <= 0 || (int) batch.size() > spec_seqs_)) b->rows = 1; else if (b->n > 1) --sets;
+        }
+        if (batch.size() == 1) { run_one(*batch[0]); return; }
+        std::vector<nc::BatchItem> items;
+        for (Step * b : batch) items.push_back({b->slot, b->toks, b->rows});
+        const size_t V = (size_t) eng_.n_vocab();
+        for (;;) {
+            try {
+                eng_.decode_batch(items.data(), (int) items.size(), rows_.data());
+                size_t r = 0;
+                for (Step * b : batch) { memcpy(b->out, rows_.data() + r * V, (size_t) b->rows * V * sizeof(float)); r += b->rows; }
+                return;
+            } catch (const std::exception & e) {
+                if (pool_full(e) && evict_idle(0)) continue;
+                fprintf(stderr, "pass of %zu requests failed (%s): one by one\n", batch.size(), e.what());
+                break;
+            }
+        }
+        for (Step * b : batch) run_one(*b);      // so that only the request that cannot go on fails
+    }
+
     // Applies the stop strings to new content and forwards what is safe to send.
     bool emit(const GenRequest & rq, GenResult & out, std::string & held, size_t max_stop, const std::string & c,
               const std::string & r, bool final, bool & stopped,
@@ -202,11 +441,24 @@ private:
 
     nc::Engine eng_;
     nc::Tokenizer tok_;
-    std::vector<float> logits_, spec_l1_;
     bool spec_ = true;
-    std::vector<int32_t> ctx_;       // the tokens the engine state stands for
-    std::mutex mu_;
+    std::mutex eng_mu_;              // every use of the engine (it holds one bound sequence at a time)
+    std::vector<Slot> slots_;
+    std::mutex sm_;                  // slots_' busy flags and what free slots hold
+    std::condition_variable scv_;
+    std::mutex bm_;                  // the shared pass
+    std::condition_variable bcv_;
+    std::vector<Step *> pend_;
+    bool running_ = false;
+    int n_gen_ = 0, n_unverified_ = 0;
+    double first_ms_ = 0;
+    uint64_t batches_ = 0;
+    std::vector<float> rows_;        // logits of one pass
+    int spec_seqs_ = 1;              // guesses go along while at most this many requests generate (NC_SPEC_SEQS)
+    double wait_ms_ = 10.0;          // how long a pass waits for a request that has not handed in its token (NC_BATCH_WAIT_MS)
+    double idle_s_ = 600.0;          // a slot that was idle this long gives its conversation up (NC_SLOT_IDLE_S)
     uint64_t last_hits_ = 0, last_calls_ = 0;
+    int st_n_ = 0; size_t st_rows_ = 0; double st_eng_ = 0, st_lock_ = 0, st_gap_ = 0, st_end_ = 0;   // NC_BATCH_STATS
 };
 
 nc::SamplerParams sampling_from(const json & body) {
@@ -276,6 +528,7 @@ int main(int argc, char ** argv) {
         else if (a == "--hot-file") opt.hot_file = next();
         else if (a == "--down-file") opt.down_file = next();
         else if (a == "--alias") { alias = next(); alias_set = true; }
+        else if (a == "--parallel" || a == "-np") opt.n_parallel = std::clamp(atoi(next().c_str()), 1, 8);
         else if (a == "--ablate") opt.ablate_file = next();
         else if (a == "--ablate-scale") opt.ablate_scale = (float) atof(next().c_str());
         else if (a == "--api-key") api_key = next();
@@ -298,7 +551,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: nc-server -m model.gguf [--host H] [--port N] [--ctx N] [--batch N] [--threads N]\n"
                         "                 [--hot-file f] [--expert-cache-mb N] [--alias name] [--api-key k | --api-key-file f]\n"
                         "                 [--reasoning-effort low|high|max] [--no-spec] [--bf16]\n"
-                        "                 [--ablate file.abl] [--ablate-scale X]\n");
+                        "                 [--ablate file.abl] [--ablate-scale X] [--parallel N]\n");
         return 1;
     }
 

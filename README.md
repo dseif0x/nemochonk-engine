@@ -14,6 +14,7 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB DDR5-6400, model in the page cache.
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
 | Generation, 12-turn chat session through the server, `--ctx 262144` | 67 to 81 tok/s (75 on average) | 20.5 tok/s |
+| Generation, 2 / 4 chat requests at the same time (`--parallel`), all of them together | 86 to 96 / 96 to 108 tok/s | |
 | Generation right after a 16K-token prompt, no speculation | 53 tok/s | 1.3 tok/s at 26K |
 | Prefill, 4,096-token prompt | 1,500 tok/s | 294 tok/s |
 | Prefill, 16K-token prompt | 2,100 tok/s | |
@@ -193,7 +194,8 @@ preloading; it is just not updated at exit.
 
 - The model's reasoning comes back as `reasoning_content`, tool calls as
   `tool_calls`. Message text never becomes a control token.
-- One request at a time; others wait.
+- One request at a time; others wait. With `--parallel N` (up to 8) N requests
+  run at the same time, see below.
 - Prompt reuse: a request that extends the previous conversation only pays for
   the new tokens. The recurrent layers cannot rewind, so the engine keeps one
   checkpoint at the end of each prompt and rolls back to it when the next request
@@ -205,10 +207,55 @@ preloading; it is just not updated at exit.
   after the next start. Without it the first few hundred tokens run slower.
 - Options: `--ctx N` (the largest context; each 1,000 tokens that are in use cost
   about 6 MB of VRAM, taken from the expert cache as the context grows and given
-  back when a shorter conversation starts), `--batch N` and `--wide N` (prefill sub-batch and tokens per expert pass, defaults 4096 and 16384; their scratch memory comes out of the expert cache, `--batch 256` gives the cache about 2.5 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`, `--ablate file.abl` and `--ablate-scale X` (see above),
+  back when a shorter conversation starts), `--batch N` and `--wide N` (prefill sub-batch and tokens per expert pass, defaults 4096 and 16384; their scratch memory comes out of the expert cache, `--batch 256` gives the cache about 2.5 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`, `--ablate file.abl` and `--ablate-scale X` (see above), `--parallel N` (see below),
   `--api-key k` (or `NC_API_KEY`, or `--api-key-file f`: first line of the file), `--reasoning-effort low|high|max` (default for
   requests that do not say), `--expert-cache-mb N`, `--no-spec` (no speculative decoding), `--bf16`.
 - `timings.draft_n` and `timings.draft_n_accepted` in the response count the guesses.
+
+### Several requests at once (`--parallel N`)
+
+For clients that start requests side by side (an agent with subagents, several
+users). Each request gets a slot: a sequence of the engine with its own
+recurrent state, checkpoint and range of the attention cache, so each
+conversation also keeps its prompt reuse. A request takes the free slot whose
+conversation it continues, else an empty one, else the one that was idle
+longest; when all slots are busy it waits.
+
+The next tokens of all requests that are generating go through the model in
+one pass: every matrix product that reads weights runs once for all of them,
+only the two mixers (recurrent step, attention) go sequence by sequence. A
+pass with 4 requests takes about 36 ms instead of 4 x 13.
+
+| requests generating | tok/s each | tok/s together |
+|---|---|---|
+| 1 | 75 | 75 |
+| 2 | 43 to 48 | 86 to 96 |
+| 4 | 24 to 27 | 96 to 108 |
+| 7 to 8 | 12 to 14 | 86 to 107 |
+
+(Different chat conversations, `--ctx 262144`. With the same text in every
+sequence, `nc-run --batch-test`, it is 98 / 122 / 134 tok/s for 2 / 4 / 8:
+different conversations ask for different experts, more of them are not in
+VRAM and the CPU has to compute them.) So the gain is real but far from
+linear, and beyond 4 nothing is added: one pass is dominated by the experts,
+and those are per token. `--parallel 4` is a good value.
+
+- Guesses (speculative decoding) only go along while one request is
+  generating; with more they cost more than they bring (`NC_SPEC_SEQS=2`
+  changes that).
+- A prompt is read by its own request, in pieces of 4,096 tokens while others
+  generate, so they keep getting passes in between.
+- `--ctx` is the room for all conversations together (and the most one of them
+  can have). When it runs out, idle slots give up their conversation; a slot
+  that was idle for 10 minutes does so anyway (`NC_SLOT_IDLE_S`), because its
+  attention cache is VRAM the experts could use.
+- Each slot costs 63 MB of VRAM for its recurrent state and checkpoint,
+  whether used or not. With one request at a time the speed is the same as
+  without the option (74 vs 75 tok/s with 4 slots).
+- Requests in one pass do not change each other's results beyond the usual
+  run-to-run spread (which experts run on the CPU depends on timing).
+- Needs the 8-bit KV cache (not with `--kv-f32`).
+- `NC_BATCH_STATS=1` logs passes, requests per pass and time per pass.
 
 ## nc-run
 
