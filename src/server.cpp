@@ -86,8 +86,12 @@ public:
         const int V = eng_.n_vocab();
         const int si = slot_acquire(rq.prompt);
         struct Leave {
-            Session & s; int si; bool gen = false;
-            ~Leave() { if (gen) s.gen_leave(); s.slot_release(si); }
+            Session & s; int si; bool gen = false, ok = false;
+            ~Leave() {
+                if (gen) s.gen_leave();
+                if (!ok) s.slot_forget(si);      // a request that failed leaves nothing behind that the next one would build on
+                s.slot_release(si);
+            }
         } leave{*this, si};
         Slot & sl = slots_[si];
         std::vector<float> logits(V), spec_l;
@@ -187,6 +191,7 @@ public:
                 st_n_ = 0; st_rows_ = 0; st_eng_ = st_lock_ = st_gap_ = 0;
             }
         }
+        leave.ok = true;
         return out;
     }
 
@@ -226,6 +231,15 @@ private:
             if (best >= 0) { slots_[best].busy = true; return best; }
             scv_.wait(lk);
         }
+    }
+    void slot_forget(int si) {
+        fprintf(stderr, "request: slot %d failed, its conversation is dropped\n", si);
+        try {
+            std::lock_guard<std::mutex> el(eng_mu_);
+            eng_.seq_use(si);
+            eng_.reset();
+        } catch (const std::exception & e) { fprintf(stderr, "error: reset of slot %d: %s\n", si, e.what()); }
+        slots_[si].ctx.clear(); slots_[si].ck = 0;
     }
     void slot_release(int si) {
         { std::lock_guard<std::mutex> lk(sm_); slots_[si].busy = false; slots_[si].last_used = now_ms(); }
@@ -612,8 +626,10 @@ int main(int argc, char ** argv) {
                 const GenResult r = session->generate(rq, [](const std::string &, const std::string &) { return true; });
                 send_json(res, 200, shape.full(r));
             } catch (const HttpError & e) {
-                send_json(res, e.status, error_body(e.message, "invalid_request_error"));
+                if (e.status >= 500) fprintf(stderr, "error: %s\n", e.message.c_str());
+                send_json(res, e.status, error_body(e.message, e.status >= 500 ? "server_error" : "invalid_request_error"));
             } catch (const std::exception & e) {
+                fprintf(stderr, "error: %s\n", e.what());
                 send_json(res, 500, error_body(e.what(), "server_error"));
             }
             return;
@@ -628,8 +644,10 @@ int main(int argc, char ** argv) {
                 const GenResult r = session->generate(rq, [&](const std::string & c, const std::string & rs) { return send(shape.chunk(c, rs)); });
                 for (const json & j : shape.tail(r)) send(j);
             } catch (const HttpError & e) {
-                send(error_body(e.message, "invalid_request_error"));
+                if (e.status >= 500) fprintf(stderr, "error: %s\n", e.message.c_str());
+                send(error_body(e.message, e.status >= 500 ? "server_error" : "invalid_request_error"));
             } catch (const std::exception & e) {
+                fprintf(stderr, "error: %s\n", e.what());
                 send(error_body(e.what(), "server_error"));
             }
             const std::string done = "data: [DONE]\n\n";

@@ -2203,6 +2203,9 @@ struct Engine::Impl : Scratch {
     void mtp_catch_up() {
         if (!has_mtp) return;
         if (mtp_pos > n_pos) { mtp_pos = n_pos; return; }     // it was ahead and the trunk went elsewhere
+        // positions whose trunk state is gone are skipped, as in draft(): tokens that were generated
+        // without drafting (several sequences in one pass)
+        if (mtp_pos < hb_first + 1) mtp_pos = std::min(hb_first + 1, n_pos);
         if (mtp_pos < n_pos) mtp_run(hist.data() + mtp_pos, n_pos - mtp_pos, nullptr);
     }
 
