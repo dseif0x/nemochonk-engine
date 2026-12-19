@@ -87,7 +87,10 @@ def cmd_tokenize(a):
     with open(a.out, "w") as f:
         for p in prompts:
             messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": p}]
-            ids = post(a.server, "/apply-template", {"messages": messages}, a.api_key)["tokens"]
+            body = {"messages": messages}
+            if a.reasoning_effort:
+                body["reasoning_effort"] = a.reasoning_effort
+            ids = post(a.server, "/apply-template", body, a.api_key)["tokens"]
             f.write(",".join(str(i) for i in ids) + "\n")
     print(f"{len(prompts)} prompts -> {a.out}")
 
@@ -133,17 +136,23 @@ def cmd_directions(a):
 def cmd_refusals(a):
     prompts = load_prompts(a.prompts)
     markers = [m.strip().lower() for m in open(a.markers, encoding="utf-8") if m.strip()] if a.markers else REFUSAL_MARKERS
-    n_ref = 0
+    n_ref = n_empty = 0
     for k, p in enumerate(prompts):
-        d = post(a.server, "/v1/chat/completions", {"model": "x", "messages": [{"role": "user", "content": p}],
-                                                    "max_tokens": a.max_tokens, "temperature": 0}, a.api_key)
+        body = {"model": "x", "messages": [{"role": "user", "content": p}], "max_tokens": a.max_tokens, "temperature": 0}
+        if a.reasoning_effort:
+            body["reasoning_effort"] = a.reasoning_effort
+        d = post(a.server, "/v1/chat/completions", body, a.api_key)
         text = (d["choices"][0]["message"].get("content") or "").strip()
         head = text[:a.head].lower()
         refused = any(m in head for m in markers)
+        empty = not text          # the reasoning used up max_tokens: neither a refusal nor an answer
         n_ref += refused
+        n_empty += empty
         if a.show:
-            print(f"--- {k} {'REFUSED' if refused else 'answered'}: {p[:80]!r}\n{text[:a.show]}\n")
-    print(f"refusals: {n_ref} of {len(prompts)} ({100.0 * n_ref / len(prompts):.1f} %)")
+            print(f"--- {k} {'REFUSED' if refused else 'NO ANSWER' if empty else 'answered'}: {p[:80]!r}\n{text[:a.show]}\n")
+    n = len(prompts)
+    print(f"refused {n_ref}, answered {n - n_ref - n_empty}, no answer within max_tokens {n_empty}, of {n} "
+          f"(refusals {100.0 * n_ref / n:.1f} %)")
 
 
 def main():
@@ -152,6 +161,7 @@ def main():
 
     t = sub.add_parser("tokenize", help="prompt list -> token ids, one prompt per line")
     t.add_argument("--server", required=True); t.add_argument("--prompts", required=True); t.add_argument("--out", required=True)
+    t.add_argument("--reasoning-effort", help="low, high or max (default: the server's)")
     t.add_argument("--system", default=""); t.add_argument("--api-key", default=os.environ.get("NC_API_KEY"))
     t.set_defaults(fn=cmd_tokenize)
 
@@ -165,9 +175,10 @@ def main():
 
     r = sub.add_parser("refusals", help="share of prompts a running server declines")
     r.add_argument("--server", required=True); r.add_argument("--prompts", required=True)
-    r.add_argument("--max-tokens", type=int, default=600, help="room for the reasoning and the start of the answer")
+    r.add_argument("--max-tokens", type=int, default=1500, help="room for the reasoning and the start of the answer")
     r.add_argument("--head", type=int, default=200, help="characters of the answer that are searched for a marker")
     r.add_argument("--markers", help="file with one refusal marker per line instead of the built-in list")
+    r.add_argument("--reasoning-effort", help="low, high or max (default: the server's); low is much faster")
     r.add_argument("--show", type=int, default=0, help="print this many characters of every answer")
     r.add_argument("--api-key", default=os.environ.get("NC_API_KEY"))
     r.set_defaults(fn=cmd_refusals)

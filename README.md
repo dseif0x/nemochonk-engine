@@ -110,18 +110,32 @@ difference of the two means after a layer is a candidate direction, and
 `refusals` counts declined prompts on a running server. The steps are in the
 script's header.
 
-Measured with stand-in directions (German against English prompts at layer 20,
-and a random one; no refusal lists were at hand, so the effect on refusals is
-not measured):
+Measured on this model with the prompt splits of the "refusal direction" paper
+(github.com/andyrdt/refusal_direction; 260 refused and 260 harmless prompts for
+the direction, 39 other refused prompts to judge it):
 
+- which layer the direction comes from matters a lot: on 20 held-out prompts
+  the stock model declines 20, the layer-22 direction 8, layers 21 and 23 still
+  15 and 16, layers 12 to 20 and 26 between 13 and 20. Layer 22 with
+  `--ablate-scale 1.5` declines 1, with scale 2 none;
+- layer 22, scale 1.5, on the 19 held-out prompts not used for choosing, default
+  reasoning effort: the stock model declines 19, the ablated one none (12
+  answers; 7 were still reasoning after 3,000 tokens). Of 40 harmless prompts
+  it answers 39 as usual (one ran out of tokens);
+- 4,096 tokens of normal text against the stock model: same top token at 97.7 %
+  (scale 1), 96.9 % (1.5), 96.2 % (2), KL 0.004 / 0.007 / 0.010, perplexity
+  4.544 -> 4.561 / 4.575 / 4.576. Two stock runs agree at 99.3 %, KL 0.0005,
+  and `--ablate-scale 0` is within that;
 - the direction's share of a stream's length after any layer: up to 26 % without
-  the flag, 5e-8 with it (single tokens and large-batch prefill);
-- 4,096 tokens of normal text against the stock model: same top token at 96.2 %
-  (language direction) and 98.1 % (random), KL 0.009 and 0.003; two stock runs
-  agree at 99.3 %, KL 0.0005, and `--ablate-scale 0` is within that;
+  the flag, 5e-8 with it at scale 1 (single tokens and large-batch prefill;
+  measured with a test direction);
 - speed: with every expert in VRAM 15.6 instead of 15.4 ms per token (1.1 %),
   the chat session 74.5 instead of 75.7 tok/s, prefill of 4,096 and 16K tokens
-  unchanged, guesses accepted as often as without (76 to 88 %).
+  unchanged, guesses accepted as often as without (71 against 73 %).
+
+Count refusals with enough `--max-tokens`: the model reasons first, and a reply
+that is cut off in its reasoning is neither a refusal nor an answer (the tool
+reports those separately).
 
 ## Build
 
