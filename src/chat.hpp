@@ -26,7 +26,10 @@ struct ChatParams {
 std::string dumps(const json & j);
 
 // Prompt token ids including BOS. Throws ChatError on unsupported input.
-std::vector<int32_t> render_chat(const Tokenizer & tok, const ChatParams & p);
+// With `images`, image parts of user and tool messages are allowed: each becomes one [IMG]
+// token in the result (to be replaced by the image's positions) and its part is appended to
+// `images`, in order.
+std::vector<int32_t> render_chat(const Tokenizer & tok, const ChatParams & p, std::vector<json> * images = nullptr);
 
 // Incremental parser for the generated tokens: splits reasoning ([THINK]..[/THINK]),
 // answer text and tool calls ([TOOL_CALLS]name[ARGS]{...}).

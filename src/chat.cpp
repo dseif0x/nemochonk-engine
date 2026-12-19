@@ -32,6 +32,7 @@ struct Builder {
     const Tokenizer & tok;
     std::vector<int32_t> ids;
     std::string text;
+    std::vector<json> * images = nullptr;
 
     void flush() {
         if (!text.empty()) { tok.encode(text, ids, false); text.clear(); }
@@ -72,8 +73,11 @@ void content(Builder & b, const json & m, TextState & st) {
                 b.text += str_or_empty(part, "thinking");
                 sep.clear(); st.text = false;
                 if (!part.contains("closed") || part["closed"].get<bool>()) b.special("[/THINK]");
-            } else if (type == "image" || type == "image_url") {
-                throw ChatError("images are not supported by this engine");
+            } else if ((type == "image" || type == "image_url") && (role == "user" || role == "tool")) {
+                if (!b.images) throw ChatError("images are not supported: the server runs without a vision encoder (--mmproj)");
+                b.special("[IMG]");
+                b.images->push_back(part);
+                sep.clear(); st.text = false;
             } else {
                 throw ChatError("Unsupported content for " + role);
             }
@@ -91,11 +95,11 @@ std::string dumps(const json & j) {
     return o;
 }
 
-std::vector<int32_t> render_chat(const Tokenizer & tok, const ChatParams & p) {
+std::vector<int32_t> render_chat(const Tokenizer & tok, const ChatParams & p, std::vector<json> * images) {
     if (!p.messages.is_array() || p.messages.empty()) throw ChatError("messages must be a non-empty array");
     if (p.reasoning_effort != "low" && p.reasoning_effort != "high" && p.reasoning_effort != "max")
         throw ChatError("reasoning_effort must be low, high or max");
-    Builder b{tok, {}, {}};
+    Builder b{tok, {}, {}, images};
     b.ids.push_back(tok.bos());
     TextState ns;
     bool first_user = true;

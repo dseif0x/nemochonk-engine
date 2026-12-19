@@ -46,7 +46,11 @@ json error_body(const std::string & msg, const char * type) {
 }
 
 struct GenRequest {
+    // image positions hold a negative number that stands for the image (so that prompts with
+    // different images differ); see Session::expand_images
     std::vector<int32_t> prompt;
+    struct Img { int pos; std::shared_ptr<const nc::Image> im; };
+    std::vector<Img> images;
     nc::SamplerParams sampling;
     int max_tokens = -1;
     std::vector<std::string> stop;
@@ -66,9 +70,40 @@ public:
         if (const char * e = getenv("NC_SPEC_SEQS")) spec_seqs_ = atoi(e);
         if (const char * e = getenv("NC_BATCH_WAIT_MS")) wait_ms_ = atof(e);
         if (const char * e = getenv("NC_SLOT_IDLE_S")) idle_s_ = atof(e);
+        if (eng_.has_vision()) {
+            img_id_ = tok_.special("[IMG]"); img_end_ = tok_.special("[IMG_END]");
+            if (img_id_ < 0 || img_end_ < 0) throw std::runtime_error("the tokenizer has no [IMG] / [IMG_END]");
+        }
     }
 
     const nc::Tokenizer & tok() const { return tok_; }
+    bool has_vision() const { return eng_.has_vision(); }
+    // The [IMG] tokens that render_chat left in rq.prompt become the images' positions: per row
+    // of the image its tokens and an [IMG_BREAK], behind the last row [IMG_END].
+    void expand_images(GenRequest & rq, const std::vector<json> & parts) const {
+        if (parts.empty()) return;
+        const nc::VisionInfo vi = eng_.vision_info();
+        std::vector<int32_t> out;
+        size_t k = 0;
+        for (int32_t id : rq.prompt) {
+            if (id != img_id_) { out.push_back(id); continue; }
+            if (k >= parts.size()) throw HttpError{400, "image parts and [IMG] tokens do not match"};
+            const json & part = parts[k++];
+            std::string url;
+            if (part.contains("image_url") && part["image_url"].is_object() && part["image_url"].contains("url") && part["image_url"]["url"].is_string())
+                url = part["image_url"]["url"].get<std::string>();
+            else if (part.contains("image_url") && part["image_url"].is_string()) url = part["image_url"].get<std::string>();
+            else throw HttpError{400, "image part without image_url.url"};
+            std::shared_ptr<const nc::Image> im;
+            try { im = std::make_shared<const nc::Image>(nc::load_image(vi, nc::data_url_bytes(url))); }
+            catch (const std::exception & e) { throw HttpError{400, std::string("image ") + std::to_string(k) + ": " + e.what()}; }
+            rq.images.push_back({(int) out.size(), im});
+            out.insert(out.end(), (size_t) im->n_tokens(), -(int32_t) (1 + (im->hash & 0x3fffffff)));
+            out.push_back(img_end_);
+        }
+        if (k != parts.size()) throw HttpError{400, "image parts and [IMG] tokens do not match"};
+        rq.prompt.swap(out);
+    }
     int n_ctx() const { return eng_.n_ctx(); }
     int n_slots() const { return (int) slots_.size(); }
 
@@ -97,7 +132,7 @@ public:
         std::vector<float> logits(V), spec_l;
 
         const double t0 = now_ms();
-        prefill(sl, si, rq.prompt, logits.data(), out);
+        prefill(sl, si, rq, logits.data(), out);
         const double t1 = now_ms();
         out.prompt_ms = t1 - t0;
 
@@ -272,8 +307,33 @@ private:
     static bool pool_full(const std::exception & e) { return std::string(e.what()).rfind("context full: the conversations", 0) == 0; }
 
     // Reads the prompt into the slot (reusing what the slot holds) and leaves the logits after it.
-    void prefill(Slot & sl, int si, const std::vector<int32_t> & prompt, float * logits, GenResult & out) {
+    // The vectors of an image's positions: from the last few that were computed, or through the encoder.
+    // Call with eng_mu_ held.
+    std::shared_ptr<const std::vector<float>> image_rows(const nc::Image & im) {
+        for (size_t i = 0; i < img_cache_.size(); ++i)
+            if (img_cache_[i].first == im.hash && (int) (img_cache_[i].second->size() / eng_.n_embd()) == im.n_tokens()) {
+                auto hit = img_cache_[i];
+                img_cache_.erase(img_cache_.begin() + i);
+                img_cache_.push_back(hit);
+                return hit.second;
+            }
+        const double t0 = now_ms();
+        auto rows = std::make_shared<std::vector<float>>();
+        eng_.encode_image(im.chw.data(), im.w, im.h, *rows);
+        fprintf(stderr, "image: %d x %d px, %d positions, encoder %.2f s\n", im.w, im.h, im.n_tokens(), (now_ms() - t0) / 1000);
+        if (img_cache_.size() >= 8) img_cache_.erase(img_cache_.begin());
+        img_cache_.push_back({im.hash, rows});
+        return rows;
+    }
+    void prefill(Slot & sl, int si, const GenRequest & rq, float * logits, GenResult & out) {
+        const std::vector<int32_t> & prompt = rq.prompt;
         const int n_prompt = (int) prompt.size();
+        std::vector<int32_t> etok;               // what the engine gets: [IMG] at the images' positions
+        if (!rq.images.empty()) {
+            etok = prompt;
+            for (int32_t & t : etok) if (t < 0) t = img_id_;
+        }
+        const int32_t * toks = rq.images.empty() ? prompt.data() : etok.data();
         {
             std::lock_guard<std::mutex> el(eng_mu_);
             if (slots_.size() > 1) while (evict_idle(idle_s_ * 1000)) {}
@@ -291,6 +351,17 @@ private:
                 eng_.reset();
                 sl.ctx.clear();
             }
+            // images that are not in the engine yet
+            for (const GenRequest::Img & g : rq.images)
+                if (g.pos < (int) sl.ctx.size() && g.pos + g.im->n_tokens() > (int) sl.ctx.size()) { eng_.reset(); sl.ctx.clear(); }   // (cannot continue inside an image)
+            for (const GenRequest::Img & g : rq.images) {
+                if (g.pos + g.im->n_tokens() <= (int) sl.ctx.size()) continue;
+                try {
+                    auto rows = image_rows(*g.im);
+                    eng_.seq_use(si);
+                    eng_.embd_set(g.pos, rows);
+                } catch (const std::exception & e) { throw HttpError{500, e.what()}; }
+            }
         }
         out.cached_n = (int) sl.ctx.size();
         out.prompt_n = n_prompt;
@@ -303,7 +374,7 @@ private:
                 std::lock_guard<std::mutex> el(eng_mu_);
                 eng_.seq_use(si);
                 for (;;) {
-                    try { eng_.decode(prompt.data() + done, (int) n, logits); break; }
+                    try { eng_.decode(toks + done, (int) n, logits); break; }
                     catch (const std::exception & e) {
                         if (!pool_full(e) || !evict_idle(0)) throw HttpError{pool_full(e) ? 503 : 500, e.what()};
                         eng_.seq_use(si);
@@ -468,6 +539,8 @@ private:
     double first_ms_ = 0;
     uint64_t batches_ = 0;
     std::vector<float> rows_;        // logits of one pass
+    int32_t img_id_ = -1, img_end_ = -1;
+    std::vector<std::pair<uint64_t, std::shared_ptr<const std::vector<float>>>> img_cache_;   // under eng_mu_
     int spec_seqs_ = 1;              // guesses go along while at most this many requests generate (NC_SPEC_SEQS)
     double wait_ms_ = 10.0;          // how long a pass waits for a request that has not handed in its token (NC_BATCH_WAIT_MS)
     double idle_s_ = 600.0;          // a slot that was idle this long gives its conversation up (NC_SLOT_IDLE_S)
@@ -544,6 +617,7 @@ int main(int argc, char ** argv) {
         else if (a == "--alias") { alias = next(); alias_set = true; }
         else if (a == "--parallel" || a == "-np") opt.n_parallel = std::clamp(atoi(next().c_str()), 1, 8);
         else if (a == "--ablate") opt.ablate_file = next();
+        else if (a == "--mmproj") opt.mmproj_file = next();
         else if (a == "--ablate-scale") opt.ablate_scale = (float) atof(next().c_str());
         else if (a == "--api-key") api_key = next();
         else if (a == "--api-key-file") {
@@ -565,7 +639,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: nc-server -m model.gguf [--host H] [--port N] [--ctx N] [--batch N] [--threads N]\n"
                         "                 [--hot-file f] [--expert-cache-mb N] [--alias name] [--api-key k | --api-key-file f]\n"
                         "                 [--reasoning-effort low|high|max] [--no-spec] [--bf16]\n"
-                        "                 [--ablate file.abl] [--ablate-scale X] [--parallel N]\n");
+                        "                 [--ablate file.abl] [--ablate-scale X] [--parallel N] [--mmproj mmproj-F16.gguf]\n");
         return 1;
     }
 
@@ -680,7 +754,8 @@ int main(int argc, char ** argv) {
         const json body = json::parse(req.body, nullptr, false);
         if (!body.is_object()) return send_json(res, 400, error_body("invalid JSON", "invalid_request_error"));
         try {
-            const std::vector<int32_t> ids = nc::render_chat(session->tok(), chat_params(body));
+            std::vector<json> images;
+            const std::vector<int32_t> ids = nc::render_chat(session->tok(), chat_params(body), session->has_vision() ? &images : nullptr);
             std::string text;
             for (int32_t id : ids) text += session->tok().piece(id, true);
             send_json(res, 200, {{"tokens", ids}, {"prompt", text}});
@@ -694,7 +769,11 @@ int main(int argc, char ** argv) {
         if (!body.is_object()) return send_json(res, 400, error_body("invalid JSON", "invalid_request_error"));
         GenRequest rq;
         try {
-            rq.prompt = nc::render_chat(session->tok(), chat_params(body));
+            std::vector<json> images;
+            rq.prompt = nc::render_chat(session->tok(), chat_params(body), session->has_vision() ? &images : nullptr);
+            session->expand_images(rq, images);
+        } catch (const HttpError & e) {
+            return send_json(res, e.status, error_body(e.message, "invalid_request_error"));
         } catch (const nc::ChatError & e) {
             return send_json(res, 400, error_body(e.what(), "invalid_request_error"));
         } catch (const json::exception & e) {

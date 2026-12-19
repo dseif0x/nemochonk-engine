@@ -1,4 +1,6 @@
 #pragma once
+#include "image.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -21,6 +23,7 @@ struct EngineOptions {
     int n_parallel = 1;            // sequences (conversations) the engine holds at once; decode_batch() runs several in one pass
     std::string ablate_file;       // .abl file: a direction that is removed from everything written to the residual streams
     float ablate_scale = 1.0f;     // how much of it is removed (0: off)
+    std::string mmproj_file;       // the vision encoder (the mmproj GGUF llama.cpp uses, F16): images as input
     std::string down_file;         // the experts' down matrices by columns; written once if missing (24 GB), then used instead of the GGUF's
 };
 
@@ -85,6 +88,17 @@ public:
     void seq_release();
     int spec_sets() const;
     void decode_batch(const BatchItem * items, int n_items, float * logits);
+
+    // Images (with EngineOptions::mmproj_file). encode_image() turns preprocessed pixels
+    // ([3][h][w], see image.hpp) into the vectors of the image's positions: per row its tokens and,
+    // behind every row but the last, the [IMG_BREAK] vector. embd_set(pos, rows) makes the bound
+    // sequence read them at positions pos .. instead of the embeddings of the tokens that
+    // decode() gets there (pass any token, e.g. [IMG]); pos must not be decoded yet, and vectors
+    // set earlier for positions from pos on are dropped. reset() drops all.
+    bool has_vision() const;
+    VisionInfo vision_info() const;
+    void encode_image(const float * chw, int w, int h, std::vector<float> & rows);
+    void embd_set(int pos, std::shared_ptr<const std::vector<float>> rows);
 
     // Debug: copy of the residual streams [n_embd][3] after layer il of the last decode.
     void set_dump_layers(bool on);

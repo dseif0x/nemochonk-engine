@@ -15,6 +15,7 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB DDR5-6400, model in the page cache.
 |---|---|---|
 | Generation, 12-turn chat session through the server, `--ctx 262144` | 67 to 81 tok/s (75 on average) | 20.5 tok/s |
 | Generation, 2 / 4 chat requests at the same time (`--parallel`), all of them together | 86 to 96 / 96 to 108 tok/s | |
+| An image in the prompt: 900 x 600 px / 16:9 screenshot / full size (1540 x 1540), until the first token | 0.9 to 1.5 s / 2.3 s / 4.5 s | |
 | Generation right after a 16K-token prompt, no speculation | 53 tok/s | 1.3 tok/s at 26K |
 | Prefill, 4,096-token prompt | 1,500 tok/s | 294 tok/s |
 | Prefill, 16K-token prompt | 2,100 tok/s | |
@@ -187,7 +188,7 @@ preloading; it is just not updated at exit.
 
 | endpoint | |
 |---|---|
-| `POST /v1/chat/completions` | messages, `stream`, `tools`, `temperature`, `top_p`, `top_k`, `seed`, `max_tokens`, `stop`, `reasoning_effort` (low, high, max), `response_format` with a JSON schema (passed to the model, not enforced) |
+| `POST /v1/chat/completions` | messages (with `--mmproj` also images, see below), `stream`, `tools`, `temperature`, `top_p`, `top_k`, `seed`, `max_tokens`, `stop`, `reasoning_effort` (low, high, max), `response_format` with a JSON schema (passed to the model, not enforced) |
 | `POST /v1/completions` | raw prompt; control tokens such as `[INST]` are parsed |
 | `GET /v1/models`, `GET /health` | |
 | `POST /tokenize`, `POST /apply-template` | debugging: token ids of a text, the rendered prompt of a chat request |
@@ -207,7 +208,7 @@ preloading; it is just not updated at exit.
   after the next start. Without it the first few hundred tokens run slower.
 - Options: `--ctx N` (the largest context; each 1,000 tokens that are in use cost
   about 6 MB of VRAM, taken from the expert cache as the context grows and given
-  back when a shorter conversation starts), `--batch N` and `--wide N` (prefill sub-batch and tokens per expert pass, defaults 4096 and 16384; their scratch memory comes out of the expert cache, `--batch 256` gives the cache about 2.5 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`, `--ablate file.abl` and `--ablate-scale X` (see above), `--parallel N` (see below),
+  back when a shorter conversation starts), `--batch N` and `--wide N` (prefill sub-batch and tokens per expert pass, defaults 4096 and 16384; their scratch memory comes out of the expert cache, `--batch 256` gives the cache about 2.5 GB back and prefill drops to 200 tok/s), `--kv-f32` (KV cache in fp32), `--threads N`, `--alias name`, `--ablate file.abl` and `--ablate-scale X` (see above), `--parallel N` and `--mmproj file` (see below),
   `--api-key k` (or `NC_API_KEY`, or `--api-key-file f`: first line of the file), `--reasoning-effort low|high|max` (default for
   requests that do not say), `--expert-cache-mb N`, `--no-spec` (no speculative decoding), `--bf16`.
 - `timings.draft_n` and `timings.draft_n_accepted` in the response count the guesses.
@@ -256,6 +257,61 @@ and those are per token. `--parallel 4` is a good value.
   run-to-run spread (which experts run on the CPU depends on timing).
 - Needs the 8-bit KV cache (not with `--kv-f32`).
 - `NC_BATCH_STATS=1` logs passes, requests per pass and time per pass.
+
+### Images (`--mmproj file`)
+
+The model reads images through a vision encoder that is not part of the
+language model's GGUF: a Pixtral-style ViT (30 blocks, 1.7B parameters, RMS
+norms, 2D RoPE, SwiGLU), a 2x2 patch merger and a two-layer projector into
+the language model's 3072-wide input. `--mmproj` takes the file llama.cpp uses
+for it, as F16 (`mmproj-F16.gguf`, 3.3 GB, e.g. from
+unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF).
+
+```sh
+./build/nc-server -m model.gguf --mmproj mmproj-F16.gguf ...
+```
+
+- Requests: `image_url` parts with a `data:` URL (base64; PNG, JPEG, GIF, BMP
+  via stb_image) in user and tool messages, any number per message, in the
+  order of the parts. The server does not fetch links.
+- An image is scaled down to at most 1540 px on its longer side (never up),
+  rounded up to whole 28 px tiles, and costs one position per tile plus one per
+  row: 3,079 at full size, 1,735 for a 16:9 screenshot, 747 for 900 x 600.
+  Transparent pixels are put on white, as the model's own processor does.
+- **No VRAM while no image is read.** The card is full, so the encoder's
+  weights stay in the page cache. For an image they go to the GPU one layer at
+  a time (110 MB), into the memory that long prompts borrow from the expert
+  cache anyway; the image's own buffers (up to 0.9 GB at full size) are there
+  too. That upload is a small part of the time.
+- Time: the encoder takes 0.25 s (644 x 504), 0.5 s (900 x 600), 0.9 s (16:9
+  at 1540) and 2.3 s (1540 x 1540); then the positions are read like any
+  prompt. A prompt with an image takes the wide prefill path from 256 tokens
+  on (text: 1,024), which brought 770 tokens from 2.2 s to 0.9 s. As after
+  any long prompt, the borrowed experts come back in the background, so the
+  first answer tokens have fewer experts on the GPU (10 to 25 % instead of 60;
+  the speed of the whole answer was 65 to 80 tok/s in the tests).
+- The vectors of the last 8 images are kept (300 MB of RAM at most), so the same image in
+  another conversation or after a restart of the slot is not encoded again.
+  Within a conversation the image is part of the prompt that is reused anyway;
+  two different images of the same size are told apart.
+- With `--parallel`, a request that reads an image holds the engine for that
+  time: the others pause for 0.3 to 2.5 s.
+- With `--ablate`, the direction is taken out of the image vectors as out of
+  token embeddings.
+
+Check against llama.cpp (b13449, CPU, same file), which shares nothing with
+this code: on the same pixels the 431 to 1,735 vectors of four images have a
+cosine of 0.9992 to 0.9998 with llama.cpp's on average, and 0.5 to 0.97 for
+the worst one or two per image (fp16 activations here, another GELU and
+attention arithmetic there). Differences by choice: llama.cpp caps an image at
+2,116 positions unless told otherwise, this engine uses the model's 3,025; and
+llama.cpp ignores transparency. In use: shapes, colors and positions of a
+drawn test image, the headlines of a newspaper page (644 x 504) and the text
+of a phone screenshot were read correctly, also as a tool result and with two
+images in one message.
+
+`nc-run -m model.gguf --mmproj f --image file [--dump-image out.bin]` runs one
+image through the encoder and prints sizes and time.
 
 ## nc-run
 
@@ -313,4 +369,4 @@ after the other and then in one pass, compares tokens and logits and prints both
 ## License
 
 MIT. The model has its own license. `third_party/` holds nlohmann/json and
-cpp-httplib (both MIT).
+cpp-httplib (both MIT) and stb_image (public domain / MIT).

@@ -152,6 +152,14 @@ std::vector<int64_t> Gguf::arr_i(const std::string & key) const {
     return out;
 }
 
+std::vector<float> Gguf::arr_f(const std::string & key) const {
+    const KV & v = kv(key);
+    if (v.type != V_ARR || v.arr_type != V_F32) throw std::runtime_error("gguf: not a float array: " + key);
+    std::vector<float> out(v.arr_n);
+    memcpy(out.data(), v.p, v.arr_n * 4);
+    return out;
+}
+
 std::vector<std::string> Gguf::arr_s(const std::string & key) const {
     const KV & v = kv(key);
     if (v.type != V_ARR || v.arr_type != V_STR) throw std::runtime_error("gguf: not a string array: " + key);

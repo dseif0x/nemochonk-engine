@@ -13,7 +13,7 @@ set(NC_CUDA_ARCH "89" CACHE STRING "CUDA architecture")
 set(NC_MARCH "native" CACHE STRING "-march for the CPU kernels")
 set(CMAKE_CUDA_ARCHITECTURES ${NC_CUDA_ARCH})
 
-add_library(nc-core STATIC src/gguf.cpp src/cpu_expert.cpp src/tokenizer.cpp src/chat.cpp src/engine.cu)
+add_library(nc-core STATIC src/gguf.cpp src/cpu_expert.cpp src/tokenizer.cpp src/chat.cpp src/image.cpp src/engine.cu)
 target_include_directories(nc-core PUBLIC src third_party)
 target_compile_options(nc-core PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=${NC_MARCH} -Wall -Wextra>

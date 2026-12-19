@@ -3,6 +3,7 @@
 #include "cpu_expert.hpp"
 #include "gguf.hpp"
 #include "kernels.cuh"
+#include "vision.cuh"
 
 #include <cublas_v2.h>
 
@@ -133,6 +134,9 @@ struct Seq {
     float * hbuf = nullptr;
     int hb_first = -1, n_pos = 0, mtp_pos = 0, ck_pos = -1, spec_B = 0, sp_set = 0;
     int32_t mtp_ahead = -1;
+    // positions whose input is not a token's embedding but given vectors (an image)
+    struct Emb { int pos, n; std::shared_ptr<const std::vector<float>> rows; };
+    std::vector<Emb> emb;
     float draft_p = 0.0f;
     std::vector<int32_t> hist;
 };
@@ -565,6 +569,11 @@ struct Engine::Impl : Scratch {
         }
         open_down_file();
         load_ablation();
+        if (!opt.mmproj_file.empty()) {
+            vis = std::make_unique<Vision>(opt.mmproj_file, E);
+            fprintf(stderr, "vision: %d layers, images up to %d px (%d tokens), read layer by layer from %s\n", vis->n_layer, vis->info.longest_edge,
+                    (vis->info.longest_edge / (vis->P * vis->info.merge)) * (vis->info.longest_edge / (vis->P * vis->info.merge) + 1), opt.mmproj_file.c_str());
+        }
         out_head = mat("output.weight", opt.fp8 && opt.fp8_head);
         output_norm = fvec("output_norm.weight");
         hc_head_read = fvec("hc_head_read.weight");
@@ -2065,6 +2074,39 @@ struct Engine::Impl : Scratch {
     }
 
     // ---- one batch through the layers
+    int wide_min = turbo_min;                  // tokens from which a prompt takes the wide path (turbo_min, less with an image)
+    int wide_min_img = getenv("NC_WIDE_MIN_IMG") ? atoi(getenv("NC_WIDE_MIN_IMG")) : 256;
+    bool emb_off = false;                      // a pass over several sequences: generated tokens only
+    // the vectors of the bound sequence's positions pos .. pos + n (everything from pos on is replaced)
+    void embd_set(int pos, std::shared_ptr<const std::vector<float>> rows) {
+        if (!rows || rows->empty() || rows->size() % E) throw std::runtime_error("embd_set: bad size");
+        if (pos < n_pos) throw std::runtime_error("embd_set: position already decoded");
+        auto & v = seqs[bound].emb;
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const Seq::Emb & r) { return r.pos + r.n > pos; }), v.end());
+        v.push_back({pos, (int) (rows->size() / E), std::move(rows)});
+    }
+    void embd_trim() {
+        auto & v = seqs[bound].emb;
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const Seq::Emb & r) { return r.pos >= n_pos; }), v.end());
+    }
+    // ---- vision
+    std::unique_ptr<Vision> vis;
+    void vision_encode(const float * chw, int w, int h, std::vector<float> & out) {
+        if (!vis) throw std::runtime_error("no vision encoder loaded (--mmproj)");
+        const size_t need = vis->need(w, h);
+        // the encoder works in the prefill arena: its experts make room as for a long prompt
+        // (the prompt with the image follows; decode() gives the arena back)
+        use(0);
+        lend();
+        CU(cudaDeviceSynchronize());
+        if (arena && arena_size >= need) { vis->encode(cub, arena, arena_size, chw, w, h, out); return; }
+        void * p = nullptr;
+        if (cudaMalloc(&p, need) != cudaSuccess)
+            throw std::runtime_error("image too large for the free GPU memory (" + std::to_string(need >> 20) + " MB needed; the prefill arena has " + std::to_string(arena_size >> 20) + ")");
+        try { vis->encode(cub, (uint8_t *) p, need, chw, w, h, out); } catch (...) { cudaFree(p); throw; }
+        cudaFree(p);
+    }
+
     void embed(const int32_t * tokens, int B, int position) {
         upload_embd(tokens, B, position);
         k_init_streams<<<nb((size_t) B * E), 256>>>(streams, emb_d, B * E, S);
@@ -2080,6 +2122,11 @@ struct Engine::Impl : Scratch {
                 memcpy(&o[i], &b, 4);
             }
         }
+        if (!emb_off)
+            for (const Seq::Emb & r : seqs[bound].emb) {
+                const int a = std::max(r.pos, position), b = std::min(r.pos + r.n, position + B);
+                if (a < b) memcpy(h_emb + (size_t) (a - position) * E, r.rows->data() + (size_t) (a - r.pos) * E, (size_t) (b - a) * E * sizeof(float));
+            }
         CU(cudaMemcpy(emb_d, h_emb, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice));
         ablate(emb_d, B, 0);
     }
@@ -2396,7 +2443,7 @@ struct Engine::Impl : Scratch {
         kv_need(n_pos + B + 1);
         const double t_start = now_ms();
         const double e0 = tm.expert_ms;
-        const bool turbo = turbo_min && B >= turbo_min && !dump;
+        const bool turbo = turbo_min && B >= wide_min && !dump;
         if (turbo) { forward_wide(tokens, B, logits_last, logits_all); return; }
         unlend();
         if (profile && B <= 1 + SPEC_MAX && !prof_gen) {      // the profile covers generation only
@@ -2550,7 +2597,9 @@ struct Engine::Impl : Scratch {
             mb_toks.insert(mb_toks.end(), it.tokens, it.tokens + it.n);
         }
         use(0);
-        embed(mb_toks.data(), B, 0);
+        emb_off = true;
+        try { embed(mb_toks.data(), B, 0); } catch (...) { emb_off = false; throw; }
+        emb_off = false;
         segs = sg;
         try {
             for (int il = 0; il < n_layer; ++il) {
@@ -2600,14 +2649,23 @@ struct Engine::Impl : Scratch {
         int n_wide_tok = 0;
         // a long prompt is fresh evidence of what the answer will use: older uses fade first
         if (turbo_min && n >= turbo_min) fast_age(std::min(n, prompt_fspan));
+        // A prompt with an image takes the wide path from a few hundred tokens on: images make
+        // prompts of that size common, and the pipelined path reads them at a fifth of the speed.
+        wide_min = turbo_min;
+        if (turbo_min) {
+            bool img = lent;                   // (the vision encoder just used the arena)
+            for (const Seq::Emb & r : seqs[bound].emb) img = img || (r.pos + r.n > n_pos && r.pos < n_pos + n);
+            if (img) wide_min = std::min(turbo_min, wide_min_img);
+        }
+        struct Back { Impl & m; ~Back() { m.wide_min = m.turbo_min; } } back_{*this};
         for (int i = 0, B; i < n; i += B) {
             const int rem = n - i;
-            if (turbo_min && rem >= turbo_min) {
+            if (turbo_min && rem >= wide_min) {
                 B = std::min(w_cap, rem);
-                if (rem - B > 0 && rem - B < turbo_min) B = rem - turbo_min;   // no small rest for the slow path
+                if (rem - B > 0 && rem - B < wide_min) B = rem - wide_min;   // no small rest for the slow path
             } else B = std::min(small, rem);
             const bool last = i + B == n;
-            if (turbo_min && B >= turbo_min) n_wide_tok += B;
+            if (turbo_min && B >= wide_min) n_wide_tok += B;
             forward(tokens + i, B, last ? logits_last : nullptr, logits_all ? logits_all + (size_t) i * V : nullptr);
             if (B > 1) mtp_catch_up();     // prefill; single tokens are caught up by the next draft()
         }
@@ -2643,6 +2701,7 @@ struct Engine::Impl : Scratch {
         }
         n_pos = ck_pos;
         hist.resize(n_pos);
+        embd_trim();
         if (has_mtp && n_pos > 0) {
             hbuf = seqs[bound].hb;
             CU(cudaMemcpy(hbuf, ck_h, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -2656,6 +2715,7 @@ struct Engine::Impl : Scratch {
         ck_pos = -1;
         hist.clear(); mtp_pos = 0; hb_first = -1; hbuf = seqs[bound].hb; mtp_ahead = -1;
         n_pos = 0;
+        seqs[bound].emb.clear();
         for (auto & l : layers) {
             if (l.recr) {
                 CU(cudaMemset(l.conv_state, 0, (size_t) gC * (gK - 1) * sizeof(float)));
@@ -2697,5 +2757,9 @@ void Engine::decode_batch(const BatchItem * items, int n_items, float * logits) 
 void Engine::set_dump_layers(bool on) { p_->dump = on; }
 const std::vector<std::vector<float>> & Engine::layer_dumps() const { return p_->dumps; }
 const Timings & Engine::timings() const { return p_->tm; }
+bool Engine::has_vision() const { return (bool) p_->vis; }
+VisionInfo Engine::vision_info() const { if (!p_->vis) throw std::runtime_error("no vision encoder loaded"); return p_->vis->info; }
+void Engine::encode_image(const float * chw, int w, int h, std::vector<float> & rows) { p_->vision_encode(chw, w, h, rows); }
+void Engine::embd_set(int pos, std::shared_ptr<const std::vector<float>> rows) { p_->embd_set(pos, std::move(rows)); }
 
 } // namespace nc

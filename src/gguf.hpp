@@ -50,6 +50,7 @@ public:
     double      f(const std::string & key) const;      // any float
     std::string s(const std::string & key) const;
     std::vector<int64_t>     arr_i(const std::string & key) const;
+    std::vector<float>       arr_f(const std::string & key) const;   // f32 array
     std::vector<std::string> arr_s(const std::string & key) const;
 
     const std::map<std::string, Tensor> & tensors() const { return tensors_; }

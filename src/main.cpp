@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -18,7 +19,7 @@ static double now_ms() {
 
 int main(int argc, char ** argv) {
     nc::EngineOptions opt;
-    std::string tokens_arg, dump_logits, dump_layers, prompts_file;
+    std::string tokens_arg, dump_logits, dump_layers, prompts_file, image_file, image_dump;
     int n_gen = 0;
     size_t n_batch = 0;
     bool spec = false, batch_test = false;
@@ -44,6 +45,9 @@ int main(int argc, char ** argv) {
         else if (a == "--bf16") opt.fp8 = false;
         else if (a == "--bf16-head") opt.fp8_head = false;
         else if (a == "--ablate") opt.ablate_file = next();
+        else if (a == "--mmproj") opt.mmproj_file = next();
+        else if (a == "--image") image_file = next();
+        else if (a == "--dump-image") image_dump = next();
         else if (a == "--ablate-scale") opt.ablate_scale = (float) atof(next().c_str());
         else if (a == "--prompts-file") prompts_file = next();
         else if (a == "--parallel") opt.n_parallel = atoi(next().c_str());
@@ -54,6 +58,41 @@ int main(int argc, char ** argv) {
         else if (a == "--dump-logits") dump_logits = next();
         else if (a == "--dump-layers") dump_layers = next();
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
+    }
+    if (!image_file.empty()) {
+        // one image through the vision encoder: sizes, time, and the vectors to a file
+        // (int32 rows, int32 width, then float32 [rows][width])
+        try {
+            if (opt.model_path.empty() || opt.mmproj_file.empty()) { fprintf(stderr, "--image needs -m and --mmproj\n"); return 1; }
+            opt.mtp = false;
+            nc::Engine eng(opt);
+            std::ifstream in(image_file, std::ios::binary);
+            if (!in) { fprintf(stderr, "cannot open %s\n", image_file.c_str()); return 1; }
+            const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const auto t0 = std::chrono::steady_clock::now();
+            const nc::Image im = nc::load_image(eng.vision_info(), bytes);
+            const double pre = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::vector<float> rows;
+            for (int r = 0; r < 2; ++r) {
+                const auto t1 = std::chrono::steady_clock::now();
+                eng.encode_image(im.chw.data(), im.w, im.h, rows);
+                fprintf(stderr, "image: %d x %d px -> %d x %d tokens (%d positions), preprocess %.0f ms, encoder %.0f ms\n", im.w, im.h, im.cols, im.rows, im.n_tokens(),
+                        pre, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
+            }
+            if (!image_dump.empty()) {
+                FILE * f = fopen(image_dump.c_str(), "wb");
+                if (!f) { fprintf(stderr, "cannot write %s\n", image_dump.c_str()); return 1; }
+                const int32_t hd[2] = {im.n_tokens(), eng.n_embd()};
+                fwrite(hd, sizeof(hd), 1, f);
+                fwrite(rows.data(), sizeof(float), rows.size(), f);
+                fclose(f);
+                if (FILE * g = fopen((image_dump + ".pixels").c_str(), "wb")) {
+                    const int32_t pd[2] = {im.w, im.h};
+                    fwrite(pd, sizeof(pd), 1, g); fwrite(im.chw.data(), sizeof(float), im.chw.size(), g); fclose(g);
+                }
+            }
+        } catch (const std::exception & e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }
+        return 0;
     }
     if (!prompts_file.empty() && !opt.model_path.empty() && !dump_layers.empty()) {
         // many prompts with the model loaded once: one prompt (token ids) per line; for each, the
