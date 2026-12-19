@@ -133,6 +133,19 @@ the direction, 39 other refused prompts to judge it):
   the chat session 74.5 instead of 75.7 tok/s, prefill of 4,096 and 16K tokens
   unchanged, guesses accepted as often as without (71 against 73 %).
 
+**What works better on this model: one direction per block.** A single direction
+still declined often in real use, mostly at high reasoning effort.
+`Nu0p/NemoChonk-Nano-95B-A7B-Preview-Abliterated` publishes weight overlays with
+one direction per block for blocks 8 to 33 at strengths 1.75, 2.5 and 2.75
+(its card has refusal and benchmark numbers for each).
+`tools/abl_from_overlay.py` recovers those directions from an overlay (each
+edited matrix differs from the original by a rank-1 term) into a per-layer
+`.abl` file, where a zero vector leaves a layer alone; `--ablate-scale 2.75`
+then applies the same edit at run time. Measured here with that file: of 30
+refused prompts at default reasoning effort and up to 4,000 tokens none is
+declined (2 still reasoning), of 20 at low effort none, 20 of 20 harmless
+prompts answered as usual, 81 tok/s over those requests.
+
 Count refusals with enough `--max-tokens`: the model reasons first, and a reply
 that is cut off in its reasoning is neither a refusal nor an answer (the tool
 reports those separately).
