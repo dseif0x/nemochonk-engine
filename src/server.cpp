@@ -274,6 +274,7 @@ int main(int argc, char ** argv) {
         else if (a == "--threads" || a == "-t") opt.n_threads = atoi(next().c_str());
         else if (a == "--expert-cache-mb") opt.expert_cache_mb = atoi(next().c_str());
         else if (a == "--hot-file") opt.hot_file = next();
+        else if (a == "--down-file") opt.down_file = next();
         else if (a == "--alias") alias = next();
         else if (a == "--api-key") api_key = next();
         else if (a == "--api-key-file") {

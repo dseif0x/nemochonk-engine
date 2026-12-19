@@ -18,6 +18,7 @@ struct EngineOptions {
     bool kv_q8 = true;             // KV cache as 8-bit blocks with fp16 scales (5 KB per token) instead of fp32 (20 KB)
     bool mtp = true;               // load the MTP head (layer after the trunk) for speculative decoding
     std::string hot_file;          // expert usage, loaded at start (preload) and saved at exit
+    std::string down_file;         // the experts' down matrices by columns; written once if missing (24 GB), then used instead of the GGUF's
 };
 
 struct Timings {

@@ -43,6 +43,7 @@ int main(int argc, char ** argv) {
         else if (a == "--bf16") opt.fp8 = false;
         else if (a == "--bf16-head") opt.fp8_head = false;
         else if (a == "--hot-file") opt.hot_file = next();
+        else if (a == "--down-file") opt.down_file = next();
         else if (a == "--gen") n_gen = atoi(next().c_str());
         else if (a == "--dump-logits") dump_logits = next();
         else if (a == "--dump-layers") dump_layers = next();

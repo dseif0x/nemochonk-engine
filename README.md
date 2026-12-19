@@ -13,10 +13,10 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB DDR5-6400, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, 12-turn chat session through the server, `--ctx 262144` | 58 to 72 tok/s (63 on average); 54 to 57 without speculation | 20.5 tok/s |
+| Generation, 12-turn chat session through the server, `--ctx 262144` | 65 to 78 tok/s (71 on average) | 20.5 tok/s |
 | Generation right after a 16K-token prompt, no speculation | 53 tok/s | 1.3 tok/s at 26K |
-| Prefill, 4,096-token prompt | 1,400 tok/s | 294 tok/s |
-| Prefill, 16K-token prompt | 2,070 tok/s | |
+| Prefill, 4,096-token prompt | 1,500 tok/s | 294 tok/s |
+| Prefill, 16K-token prompt | 2,100 tok/s | |
 | Prefill of 16K tokens at position 230,000 | 1,300 tok/s | |
 | 239K-token prompt, then find one sentence in it | 175 s (1,370 tok/s), found | |
 | VRAM | 11.7 GB | 11.4 GB |
@@ -37,6 +37,15 @@ MoE layers; the experts are 49.6 GB, the rest of the model 4.3 GB.
   memory of a long prompt while it is read.
 - CPU, all other experts: evaluated straight from the 4-bit blocks in the page
   cache with AVX-512.
+
+**Only the part of an expert that matters is read.** An expert is two matrices
+with a squared ReLU between them, and 86 % of what comes out of the ReLU is
+exactly zero (measured), so 86 % of the second matrix's columns do not
+contribute. With `--down-file` the engine keeps those matrices stored by columns
+(a 25 GB file next to the model, written once in half a minute, the GGUF's copy
+is then no longer read) and reads only the columns in use: 2.0 MB per expert
+call instead of 3.3 MB, on the CPU and on the GPU. The chat session went from 63
+to 71 tok/s with it; output and prefill speed are unchanged.
 
 **Which experts are in VRAM.** Expert use comes in bursts: the best fixed set
 covers 51 % of the calls of a chat session, an all-knowing cache would reach
@@ -65,14 +74,17 @@ from the page cache at 20 GB/s and expanded from MXFP4 on the GPU.
 
 **What limits generation.** Every token reads all dense weights once and 0.94 GB
 of experts. The card reads cold memory at 470 GB/s (measured), which would allow
-11.5 ms per token with every expert in VRAM; measured that way it takes about
-16.5 ms (60 tok/s). Of the difference, about 1.3 ms is matrix products below full speed
+about 10.5 ms per token with every expert in VRAM; measured that way it takes
+15.4 ms (65 tok/s). Of the difference, about 1.3 ms is matrix products below full speed
 (each launch winds up and down), the rest are some 500 small launches per token
 (stream reads and writes, state updates, routing round trips to the host) that
 cost 2 to 15 µs each because they wait on memory, not because of their number:
 fusing them into fewer launches was tried and gained nothing. The CPU reads
-experts at 52 GB/s whatever the thread count; that is the RAM. So the lever that
-remains is the share of expert calls that find their expert in VRAM.
+experts at 56 GB/s whatever the thread count and page size; that is the RAM.
+With speculation a pass still waits about 2.5 ms for the CPU, mostly in six
+early layers whose expert use is spread widest (`NC_WAIT_STATS=1` prints it per
+layer). So the lever that remains is the share of expert calls that find their
+expert in VRAM.
 
 ## Build
 
@@ -122,6 +134,9 @@ preloading; it is just not updated at exit.
   the new tokens. The recurrent layers cannot rewind, so the engine keeps one
   checkpoint at the end of each prompt and rolls back to it when the next request
   continues from there (the usual case: the client drops the reasoning).
+- `--down-file f`: the experts' second matrices by columns (see above). Written
+  if it is missing and the directory is writable, otherwise the engine runs
+  without it and says so.
 - `--hot-file` remembers which experts were hot; they are back in VRAM 0.6 s
   after the next start. Without it the first few hundred tokens run slower.
 - Options: `--ctx N` (the largest context; each 1,000 tokens that are in use cost
@@ -174,6 +189,10 @@ in `src/engine.cu`, each with its default and a comment.
   the GPU (1e-6 apart).
 - `tools/needle_test.py` hides a sentence in a long prompt: found at 60K and
   239K tokens.
+- Down matrices by columns against the GGUF layout: the CPU kernels agree to
+  2e-7; against the llama.cpp reference on 4,096 tokens the top token is the same
+  at 99.1 to 99.2 % of the positions with the file and 99.3 % without (KL 0.0006
+  either way), which is the spread between two runs of the same build.
 - Tokenizer: identical ids to `llama-tokenize` on 150,000 tokens. Chat template:
   equal to the original Jinja template on 7 cases (`tools/template_check.py`).
 

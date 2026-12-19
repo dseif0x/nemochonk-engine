@@ -16,6 +16,15 @@ void mxfp4_matvec(const uint8_t * W, int r0, int r1, int nblk, const float * x, 
 // read and decoded once (prefill: several tokens routed to one expert).
 void mxfp4_matvec_multi(const uint8_t * W, int r0, int r1, int nblk, const float * const * x, int n, float * const * y);
 
+// A down matrix [rows][cols] by columns ("transposed layout", the same number of bytes):
+//   exps [cols / 32][rows]      one E8M0 scale per row for each group of 32 columns
+//   nibs [cols][rows / 2]       column j: byte m holds row 2m (low nibble) and row 2m + 1
+// The input of a down matrix is the output of a squared ReLU, mostly exact zeros: only the
+// columns of the other entries have to be read. rows must be a multiple of 128.
+void mxfp4_transpose(const uint8_t * W, int rows, int cols, uint8_t * dst);
+// out[r] += sum over the columns j in [j0, j1) with h[j] != 0 of W[r][j] * h[j]   (j0, j1 multiples of 32)
+void mxfp4_down_sparse(const uint8_t * T, int rows, int cols, const float * h, int j0, int j1, float * out);
+
 // Squared ReLU with the tanh clamp, in place: relu(c*tanh(h/c))^2
 void relu_sqr_clamp(float * h, int n, float clamp);
 

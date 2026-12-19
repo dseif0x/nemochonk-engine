@@ -913,18 +913,65 @@ __global__ void k_mxfp4_mm(const uint8_t * __restrict__ pool, const int * __rest
     }
 }
 
+// The down matrix of an expert stored by columns (see mxfp4_transpose), times a vector that is
+// mostly exact zeros: only the columns of the other entries are read.
+// Block (pair p; q, c): rows [256 q, 256 q + 256) and columns [1024 c, 1024 c + 1024). A warp
+// takes a group of 32 columns, a lane 8 rows of each column that is in use; the block adds up
+// its 32 warps in order. y[p * NC + c][rows]: one partial sum per column quarter (NC = cols / 1024).
+__global__ void k_mxfp4_down_sparse(const uint8_t * __restrict__ pool, const int * __restrict__ slots, size_t slot_bytes,
+                                    size_t mat_off, const float * __restrict__ h, float * __restrict__ y, int rows, int cols,
+                                    const float * __restrict__ wgt) {
+    __shared__ float lut[16];
+    __shared__ float part[32][256];
+    if (threadIdx.x < 16) lut[threadIdx.x] = mxfp4_val(threadIdx.x);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int p = blockIdx.y, nc = cols >> 10;
+    const int q = blockIdx.x / nc, c = blockIdx.x - q * nc;
+    const int g = c * 32 + w;
+    const uint8_t * mt = pool + (size_t) slots[p] * slot_bytes + mat_off;
+    const uint8_t * nibs = mt + (size_t) (cols >> 5) * rows + (size_t) g * 32 * (rows >> 1) + q * 128 + lane * 4;
+    const float hv = h[(size_t) p * cols + g * 32 + lane];
+    unsigned mask = __ballot_sync(0xffffffffu, hv != 0.0f);
+    float acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    if (mask) {
+        const uint64_t e8 = *(const uint64_t *) (mt + (size_t) g * rows + q * 256 + lane * 8);
+        while (mask) {
+            const int j = __ffs(mask) - 1;
+            mask &= mask - 1;
+            const float hj = __shfl_sync(0xffffffffu, hv, j);
+            const uint32_t v = *(const uint32_t *) (nibs + (size_t) j * (rows >> 1));
+            for (int i = 0; i < 8; ++i) acc[i] += hj * lut[(v >> (4 * i)) & 15u];
+        }
+        for (int i = 0; i < 8; ++i) acc[i] *= e8m0_scale((uint32_t) (e8 >> (8 * i)) & 255u);
+    }
+    for (int i = 0; i < 8; ++i) part[w][lane * 8 + i] = acc[i];
+    __syncthreads();
+    if (threadIdx.x < 256) {
+        float v = 0.0f;
+        for (int k = 0; k < 32; ++k) v += part[k][threadIdx.x];
+        if (wgt) v *= wgt[p];
+        y[((size_t) p * nc + c) * rows + q * 256 + threadIdx.x] = v;
+    }
+}
+
 // out[t][j] = base[t][j] + sum of parts[p][j] over the token's pairs p = tokpair[t][0..n_used) (-1: none)
 // base may be null (zero); wgt: optional weight per pair
 __global__ void k_exp_combine(float * __restrict__ out, const float * __restrict__ base,
                               const float * __restrict__ parts, const int * __restrict__ tokpair, int n_used, int n,
-                              const float * __restrict__ wgt = nullptr) {
+                              const float * __restrict__ wgt = nullptr, int np = 1) {
+    // np: a pair's result comes as np partial sums, parts[p * np + c]
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= n) return;
     float v = base ? base[(size_t) t * n + j] : 0.0f;
     for (int i = 0; i < n_used; ++i) {
         const int p = tokpair[t * n_used + i];
-        if (p >= 0) v += (wgt ? wgt[p] : 1.0f) * parts[(size_t) p * n + j];
+        if (p < 0) continue;
+        float s = parts[(size_t) p * np * n + j];
+        for (int c = 1; c < np; ++c) s += parts[((size_t) p * np + c) * n + j];
+        v += (wgt ? wgt[p] : 1.0f) * s;
     }
     out[(size_t) t * n + j] = v;
 }
@@ -963,7 +1010,9 @@ __device__ __forceinline__ const uint8_t * exp_base(const uint8_t * pool, size_t
 // Per expert and matrix: the power of two that brings the largest weight below 2^8.
 // shifts[g][2]; alpha[g][0] = xinv * 2^-shift_up, alpha[g][1] = 2^-shift_down
 __global__ void k_exp_scale(const uint8_t * pool, size_t slot_bytes, const uint8_t * stage, size_t raw_bytes, size_t down_off,
-                            const int * __restrict__ src, int nbm, const float * xinv, int * shifts, float * alpha) {
+                            const int * __restrict__ src, int nbm, const float * xinv, int * shifts, float * alpha,
+                            bool td = false) {
+    // td: the down matrix is stored by columns, in the slots and in the stage alike (scales first)
     __shared__ unsigned emax[2];
     const int g = blockIdx.x;
     if (threadIdx.x < 2) emax[threadIdx.x] = 0;
@@ -973,7 +1022,8 @@ __global__ void k_exp_scale(const uint8_t * pool, size_t slot_bytes, const uint8
     for (int mat = 0; mat < 2; ++mat) {
         const uint8_t * M = base + (mat ? down_off : 0);
         unsigned m = 0;
-        for (int b = threadIdx.x; b < nbm; b += blockDim.x) m = max(m, (unsigned) (raw ? M[(size_t) b * 17] : M[(size_t) nbm * 16 + b]));
+        for (int b = threadIdx.x; b < nbm; b += blockDim.x)
+            m = max(m, (unsigned) (mat && td ? M[b] : raw ? M[(size_t) b * 17] : M[(size_t) nbm * 16 + b]));
         atomicMax(&emax[mat], m);
     }
     __syncthreads();
@@ -987,13 +1037,47 @@ __global__ void k_exp_scale(const uint8_t * pool, size_t slot_bytes, const uint8
 // out[g][2][rows][cols] as fp16, weights times 2^shift. One thread per block of 32 weights:
 // the 16 possible values of the block as fp16 in a table, nibbles read and halves written by words.
 __global__ void k_exp_to_half(const uint8_t * pool, size_t slot_bytes, const uint8_t * stage, size_t raw_bytes, size_t down_off,
-                              const int * __restrict__ src, int nbm, const int * __restrict__ shifts, __half * __restrict__ out) {
+                              const int * __restrict__ src, int nbm, const int * __restrict__ shifts, __half * __restrict__ out,
+                              bool td = false, int rows = 0, int cols = 0) {
     const int g = blockIdx.y;
     const int bi = blockIdx.x * blockDim.x + threadIdx.x;
     if (bi >= 2 * nbm) return;
     const int mat = bi >= nbm, b = bi - mat * nbm;
     const uint8_t * M = exp_base(pool, slot_bytes, stage, raw_bytes, src[g]) + (mat ? down_off : 0);
     const bool raw = src[g] < 0;
+    if (td && bi >= nbm + nbm / 8) return;
+    if (mat && td) {
+        // A down matrix [rows][cols] by columns: 32 rows of 8 columns per thread (the scales of the
+        // rows are shared by a group of 32 columns), written as the column-major matrix cuBLAS reads
+        // without a transpose. Each value has its own scale: fp16 bits by hand, the magnitudes
+        // 1, 2, 3, 4, 6, 8, 12 are 2^x or 1.5 * 2^x.
+        const int rb = rows >> 5, j8 = b / rb, c = b - j8 * rb;
+        const uint64_t * ex = (const uint64_t *) (M + (size_t) (j8 >> 2) * rows + c * 32);
+        const uint64_t e4[4] = {ex[0], ex[1], ex[2], ex[3]};
+        const int sh = shifts[g * 2 + 1] - 128;
+        for (int jj = 0; jj < 8; ++jj) {
+            const int j = j8 * 8 + jj;
+            const uint32_t * nib = (const uint32_t *) (M + (size_t) (cols >> 5) * rows + (size_t) j * (rows >> 1) + c * 16);
+            uint16_t * o = (uint16_t *) (out + ((size_t) g * 2 + 1) * nbm * 32 + (size_t) j * rows + c * 32);
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t v = nib[k];
+                const uint64_t e = e4[k];
+                uint64_t packed[2] = {0, 0};
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t n = (v >> (4 * i)) & 15u, mag = n & 7u;
+                    const int be = 15 + (int) ((0x33221100u >> (mag * 4u)) & 3u) + (int) ((e >> (8 * i)) & 255u) + sh;
+                    uint16_t hb;
+                    if (mag == 0u) hb = 0;
+                    else if (be >= 1 && be <= 30) hb = (uint16_t) (((n & 8u) << 12) | ((uint32_t) be << 10) | (((0xA8u >> mag) & 1u) << 9));
+                    else hb = __half_as_ushort(__float2half(scalbnf(mxfp4_val(n), (int) ((e >> (8 * i)) & 255u) + sh)));
+                    packed[i >> 2] |= (uint64_t) hb << (16 * (i & 3));
+                }
+                ((uint64_t *) o)[k * 2] = packed[0];
+                ((uint64_t *) o)[k * 2 + 1] = packed[1];
+            }
+        }
+        return;
+    }
     const unsigned e = raw ? M[(size_t) b * 17] : M[(size_t) nbm * 16 + b];
     const float sc = scalbnf(1.0f, (int) e - 128 + shifts[g * 2 + mat]);
     uint16_t lut[16];

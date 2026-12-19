@@ -15,6 +15,7 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <atomic>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -74,6 +75,7 @@ struct Layer {
     Mat gate_inp, latent_down, latent_up, up_shexp, down_shexp;
     Mat w_route;                               // gate_inp | latent_down stacked
     const uint8_t *up_exps = nullptr, *down_exps = nullptr;   // host (mmap), MXFP4
+    const uint8_t *down_t = nullptr;   // the down matrices by columns (down file, see mxfp4_transpose), or null
     const float * exp_probs_b = nullptr;                      // host
 
     // state after the first token of a speculative pair (swapped in on reject)
@@ -103,7 +105,7 @@ struct Scratch {
     float *exp_h, *exp_o, *d_miss;
     // pinned host
     float *h_moe, *h_lat, *h_emb;
-    std::vector<float> miss_h, miss_o;
+    std::vector<float> miss_h, miss_o; std::vector<float> miss_part;
     std::vector<Miss> miss, hits;              // hits: e = cache slot
     std::vector<CpuGroup> cpu_groups;
     std::vector<int> tok_fill;
@@ -237,6 +239,10 @@ struct Engine::Impl : Scratch {
     std::vector<ProfRow> prof_acc;
     double prof_bytes = 0;                     // weight bytes read since the last stamp
     bool prof_gen = false;
+    // NC_WAIT_STATS=1: per layer, the time a generation pass waits for the CPU experts
+    bool wait_stats = getenv("NC_WAIT_STATS") != nullptr;
+    double ws_wait[64] = {}, ws_job[64] = {}, ws_miss[64] = {};
+    long ws_n = 0; int ws_last_miss = 0;
     void prof(const char * name) {
         if (!profile) return;
         cudaDeviceSynchronize();
@@ -276,6 +282,17 @@ struct Engine::Impl : Scratch {
             fprintf(stderr, "  %-14s %7.3f ms/token  %7.1f MB of weights", p.first.c_str(), p.second / n, p.bytes / n / 1e6);
             if (p.bytes > 0) fprintf(stderr, "  %4.0f GB/s", p.bytes / 1e6 / p.second);
             fprintf(stderr, "\n");
+        }
+        if (wait_stats && ws_n) {
+            int n_moe = 0; for (int il = 0; il < n_layer; ++il) n_moe += layers[il].n_ff_exp != 0;
+            const double passes = (double) ws_n / std::max(1, n_moe);
+            double tw = 0, tj = 0;
+            fprintf(stderr, "per pass (%.0f passes): layer, CPU expert calls, CPU job ms, wait ms\n", passes);
+            for (int il = 0; il < n_layer; ++il) if (layers[il].n_ff_exp) {
+                fprintf(stderr, "  L%02d %s %5.1f %6.3f %6.3f\n", il, layers[il].recr ? "gdp " : "attn", ws_miss[il] / passes, ws_job[il] / passes, ws_wait[il] / passes);
+                tw += ws_wait[il]; tj += ws_job[il];
+            }
+            fprintf(stderr, "  total: job %.2f ms, wait %.2f ms per pass\n", tj / passes, tw / passes);
         }
         if (!getenv("NC_EXPERT_STATS") || xc_count.empty()) return;
         std::vector<float> u(xc_count);
@@ -507,6 +524,7 @@ struct Engine::Impl : Scratch {
                 l.exp_probs_b = (const float *) pb.data;
             }
         }
+        open_down_file();
         out_head = mat("output.weight", opt.fp8 && opt.fp8_head);
         output_norm = fvec("output_norm.weight");
         hc_head_read = fvec("hc_head_read.weight");
@@ -598,7 +616,7 @@ struct Engine::Impl : Scratch {
         s.h_moe = pinned<float>(N * (n_expert + n_lat)); s.h_lat = pinned<float>(N * n_lat);
         s.h_emb = pinned<float>(B * E);
         s.h_ctl = pinned<int>(5 * (size_t) P); s.d_ctl = dalloc<int>(5 * (size_t) P);
-        s.exp_h = dalloc<float>((size_t) P * xc_nff); s.exp_o = dalloc<float>((size_t) P * n_lat);
+        s.exp_h = dalloc<float>((size_t) P * xc_nff); s.exp_o = dalloc<float>((size_t) P * n_lat * (td ? xc_nff / 1024 : 1));
     }
 
     // ---- GPU expert cache
@@ -806,6 +824,80 @@ struct Engine::Impl : Scratch {
     }
 
     // one MXFP4 matrix: [rows][nblk][17 B] -> nibbles [rows][nblk][16 B] + exponents [rows][nblk]
+    // ---- the down file: every expert's down matrix stored by columns. The input of a down matrix
+    // comes out of a squared ReLU and is mostly exact zeros (86 % measured), so only the columns
+    // of the other entries are read: 0.3 MB instead of 1.7 MB per call, on the CPU and the GPU.
+    // Once the file is there, the down matrices in the GGUF are not read any more.
+    bool td = false;
+    const uint8_t * td_map = nullptr; size_t td_size = 0;
+    struct DownHdr { char magic[8]; uint64_t model_size; uint32_t n_layers, n_expert, n_lat, nff; uint32_t layer[64]; };
+    void open_down_file() {
+        if (opt.down_file.empty()) return;
+        int nff = 0; std::vector<int> ids;
+        for (int il = 0; il < (int) layers.size(); ++il) if (layers[il].n_ff_exp) { ids.push_back(il); nff = layers[il].n_ff_exp; }
+        if (ids.empty() || ids.size() > 64 || n_lat % 256 || nff % 1024) { fprintf(stderr, "down file: not for these expert sizes\n"); return; }
+        const size_t dn_sz = (size_t) n_lat * (nff / 32) * 17, per_layer = (size_t) n_expert * dn_sz;
+        const auto try_map = [&]() -> bool {
+            FILE * f = fopen(opt.down_file.c_str(), "rb");
+            if (!f) return false;
+            DownHdr h;
+            bool ok = fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "NCDOWNT1", 8) && h.model_size == gg.size() &&
+                      h.n_expert == (uint32_t) n_expert && h.n_lat == (uint32_t) n_lat && h.nff == (uint32_t) nff && h.n_layers <= 64;
+            fseek(f, 0, SEEK_END);
+            ok = ok && (size_t) ftell(f) == 4096 + h.n_layers * per_layer;
+            std::vector<long> at(layers.size(), -1);
+            if (ok) for (uint32_t i = 0; i < h.n_layers; ++i) if (h.layer[i] < layers.size()) at[h.layer[i]] = (long) i;
+            if (ok) for (int il : ids) ok = ok && at[il] >= 0;
+            if (ok) {
+                td_size = 4096 + h.n_layers * per_layer;
+                void * m = mmap(nullptr, td_size, PROT_READ, MAP_SHARED, fileno(f), 0);
+                ok = m != MAP_FAILED;
+                if (ok) { td_map = (const uint8_t *) m; for (int il : ids) layers[il].down_t = td_map + 4096 + (size_t) at[il] * per_layer; }
+            }
+            fclose(f);
+            return ok;
+        };
+        if (!try_map()) {
+            const std::string tmp = opt.down_file + ".tmp";
+            FILE * f = fopen(tmp.c_str(), "wb");
+            if (!f) { fprintf(stderr, "down file: %s is missing or not for this model, and cannot be written: running without\n", opt.down_file.c_str()); return; }
+            fprintf(stderr, "down file: writing %s (%.1f GB, once)\n", opt.down_file.c_str(), (4096 + ids.size() * per_layer) / 1e9);
+            const double t0 = now_ms();
+            std::vector<uint8_t> hb(4096, 0);
+            DownHdr h{};
+            memcpy(h.magic, "NCDOWNT1", 8); h.model_size = gg.size(); h.n_layers = (uint32_t) ids.size();
+            h.n_expert = (uint32_t) n_expert; h.n_lat = (uint32_t) n_lat; h.nff = (uint32_t) nff;
+            for (size_t i = 0; i < ids.size(); ++i) h.layer[i] = (uint32_t) ids[i];
+            memcpy(hb.data(), &h, sizeof h);
+            bool ok = fwrite(hb.data(), 1, 4096, f) == 4096;
+            const int chunk = 64;                                   // experts per write
+            std::vector<uint8_t> buf((size_t) chunk * dn_sz);
+            for (size_t i = 0; i < ids.size() && ok; ++i) {
+                const uint8_t * src = layers[ids[i]].down_exps;
+                for (int e0 = 0; e0 < n_expert && ok; e0 += chunk) {
+                    const int n = std::min(chunk, n_expert - e0);
+                    pool.parallel_for(n, [&](int k) { mxfp4_transpose(src + (size_t) (e0 + k) * dn_sz, n_lat, nff, buf.data() + (size_t) k * dn_sz); });
+                    ok = fwrite(buf.data(), dn_sz, n, f) == (size_t) n;
+                }
+                madvise((void *) src, per_layer, MADV_DONTNEED);    // not needed again: the page cache may let go of it
+            }
+            ok = fclose(f) == 0 && ok;
+            if (!ok || rename(tmp.c_str(), opt.down_file.c_str()) != 0 || !try_map()) {
+                fprintf(stderr, "down file: writing failed, running without\n"); remove(tmp.c_str()); return;
+            }
+            fprintf(stderr, "down file: written in %.0f s\n", (now_ms() - t0) / 1000);
+        }
+        td = true;
+    }
+    const uint8_t * down_src(const Layer & l) const { return td ? l.down_t : l.down_exps; }
+    // an expert's two matrices in the slot layout
+    void stage_expert(const Layer & l, int e, uint8_t * stage) const {
+        const size_t dn_sz = xc_slot_bytes - xc_down_off;
+        repack(l.up_exps + e * xc_down_off, stage, xc_nff, n_lat / 32);
+        if (td) memcpy(stage + xc_down_off, l.down_t + e * dn_sz, dn_sz);
+        else repack(l.down_exps + e * dn_sz, stage + xc_down_off, n_lat, xc_nff / 32);
+    }
+
     static void repack(const uint8_t * src, uint8_t * dst, int rows, int nblk) {
         uint8_t * nib = dst;
         uint8_t * ex = dst + (size_t) rows * nblk * 16;
@@ -820,9 +912,7 @@ struct Engine::Impl : Scratch {
         const double t0 = now_ms();
         const Layer & l = layers[key / n_expert];
         const int e = key % n_expert;
-        const size_t up_sz = xc_down_off, dn_sz = xc_slot_bytes - xc_down_off;
-        repack(l.up_exps + e * up_sz, xc_stage, xc_nff, n_lat / 32);
-        repack(l.down_exps + e * dn_sz, xc_stage + xc_down_off, n_lat, xc_nff / 32);
+        stage_expert(l, e, xc_stage);
         CU(cudaMemcpy(xc_pool + (size_t) phys(slot) * xc_slot_bytes, xc_stage, xc_slot_bytes, cudaMemcpyHostToDevice));
         if (xc_owner[slot] >= 0) xc_slot_of[xc_owner[slot]] = -1;
         xc_owner[slot] = key;
@@ -857,8 +947,7 @@ struct Engine::Impl : Scratch {
             }
             const Layer & l = layers[j.key / n_expert];
             const int e = j.key % n_expert;
-            repack(l.up_exps + e * xc_down_off, stage, xc_nff, n_lat / 32);
-            repack(l.down_exps + e * (xc_slot_bytes - xc_down_off), stage + xc_down_off, n_lat, xc_nff / 32);
+            stage_expert(l, e, stage);
             if (cudaMemcpyAsync(j.dst, stage, xc_slot_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
                 fprintf(stderr, "expert uploader: copy failed\n"); abort();
             }
@@ -1278,6 +1367,10 @@ struct Engine::Impl : Scratch {
         const float * d_wgt = (const float *) (d_ctl + 4 * P);
         for (int pass = 0; pass < 2 && n_hit; ++pass) {
             // pass 0: h = act(up x); pass 1: out = w * (down h)
+            if (pass && td) {       // by columns, only those with a nonzero h: np sums per pair
+                k_mxfp4_down_sparse<<<dim3((n_lat / 256) * (nff / 1024), n_hit), 1024>>>(xc_pool, d_slots, xc_slot_bytes, xc_down_off, exp_h, exp_o, n_lat, nff, d_wgt);
+                break;
+            }
             const int rows = pass ? n_lat : nff, nblk = pass ? nff / 32 : n_lat / 32;
             const size_t off = pass ? xc_down_off : 0;
             const float * x = pass ? exp_h : moe_logits + n_expert;
@@ -1312,6 +1405,7 @@ struct Engine::Impl : Scratch {
         const int nff = l.n_ff_exp;
         const int ms = n_expert + n_lat;
         const int n_miss = (int) miss.size();
+        ws_last_miss = n_miss;
         std::sort(miss.begin(), miss.end(), [](const Miss & a, const Miss & b) { return a.e != b.e ? a.e < b.e : a.t < b.t; });
         miss_h.resize((size_t) n_miss * nff); miss_o.resize((size_t) n_miss * n_lat);
         cpu_groups.clear();
@@ -1324,10 +1418,12 @@ struct Engine::Impl : Scratch {
         const Miss * mv = miss.data();
         const CpuGroup * gv = cpu_groups.data();
         const int G = (int) cpu_groups.size();
-        float * mh = miss_h.data(), * mo = miss_o.data();
+        if (td) miss_part.resize((size_t) n_miss * 8 * n_lat);      // up to 8 partial sums per call
+        float * mh = miss_h.data(), * mo = miss_o.data(), * mp = miss_part.data();
         const float * hm = h_moe;
         float * hl = h_lat;
-        const uint8_t * up = l.up_exps, * dn = l.down_exps;
+        const uint8_t * up = l.up_exps, * dn = down_src(l);
+        const bool sparse = td;
         ThreadPool * tp = &pool;
         const int nl = n_lat, ne = n_expert;
         const float cl = clamp;
@@ -1350,6 +1446,26 @@ struct Engine::Impl : Scratch {
                 mxfp4_matvec_multi(up + mv[g.first].e * up_sz, r0, r1, nl / 32, xs_, g.n, ys_);
                 for (int k = 0; k < g.n; ++k) relu_sqr_clamp(ys_[k] + r0, r1 - r0, cl);
             });
+            if (sparse) {
+                // by columns: the columns are split over the threads, each with its own sums
+                const int CS = std::clamp(2 * tp->size() / G, 1, 8);
+                const int per = (nff / 32 + CS - 1) / CS * 32;
+                tp->parallel_for(G * CS, [&](int i) {
+                    const CpuGroup & g = gv[i / CS];
+                    const int c = i % CS;
+                    const int j0 = std::min(nff, c * per), j1 = std::min(nff, (c + 1) * per);
+                    for (int k = 0; k < g.n; ++k) {
+                        float * o = mp + ((size_t) (g.first + k) * 8 + c) * nl;
+                        memset(o, 0, nl * sizeof(float));
+                        if (j0 < j1) mxfp4_down_sparse(dn + mv[g.first].e * dn_sz, nl, nff, mh + (size_t) (g.first + k) * nff, j0, j1, o);
+                    }
+                });
+                for (int j = 0; j < n_miss; ++j) {
+                    float * o = mo + (size_t) j * nl;
+                    memcpy(o, mp + (size_t) j * 8 * nl, nl * sizeof(float));
+                    for (int c = 1; c < CS; ++c) { const float * q = mp + ((size_t) j * 8 + c) * nl; for (int r = 0; r < nl; ++r) o[r] += q[r]; }
+                }
+            } else
             tp->parallel_for(G * C, [&](int i) {
                 const CpuGroup & g = gv[i / C];
                 const int c = i % C;
@@ -1603,7 +1719,7 @@ struct Engine::Impl : Scratch {
         std::vector<UpJob> jobs;
         uint64_t hits = 0;
         for (int oi = 0, done = 0; oi < n_ord;) {             // done: pairs of the expert already planned
-            Wave w; UpJob j{l.up_exps, l.down_exps, 0, {}};
+            Wave w; UpJob j{l.up_exps, down_src(l), 0, {}};
             w.first = off[ord[oi]] + done;
             while (oi < n_ord && w.n_seg < T_WAVE && w.pairs < t_wave_pairs) {
                 const int e = ord[oi];
@@ -1642,8 +1758,8 @@ struct Engine::Impl : Scratch {
                 stage = t_stage_d[ring];
             }
             CU(cudaMemcpy(t_src, w.src, w.n_seg * sizeof(int), cudaMemcpyHostToDevice));
-            k_exp_scale<<<w.n_seg, 256>>>(xc_pool, xc_slot_bytes, stage, t_raw, raw_up, t_src, nbm, t_xinv, t_shift, t_alpha);
-            k_exp_to_half<<<dim3(nb(2 * (size_t) nbm), w.n_seg), 256>>>(xc_pool, xc_slot_bytes, stage, t_raw, raw_up, t_src, nbm, t_shift, t_w);
+            k_exp_scale<<<w.n_seg, 256>>>(xc_pool, xc_slot_bytes, stage, t_raw, raw_up, t_src, nbm, t_xinv, t_shift, t_alpha, td);
+            k_exp_to_half<<<dim3(nb(td ? (size_t) nbm + nbm / 8 : 2 * (size_t) nbm), w.n_seg), 256>>>(xc_pool, xc_slot_bytes, stage, t_raw, raw_up, t_src, nbm, t_shift, t_w, td, n_lat, nff);
             if (ring >= 0) {
                 CU(cudaEventRecord(t_used[ring], 0));
                 { std::lock_guard<std::mutex> lk(t_mu); ++t_consumed; }
@@ -1664,7 +1780,8 @@ struct Engine::Impl : Scratch {
             lo = 0;
             for (int i = 0; i < w.n_seg; ++i) {               // out = W_down act(h)
                 const int n = w.segs[i].n;
-                cublasGemmEx(cub, CUBLAS_OP_T, CUBLAS_OP_N, n_lat, n, nff, t_alpha + 2 * i + 1, t_w + ((size_t) 2 * i + 1) * wsz, CUDA_R_16F, nff,
+                // (by columns: the buffer holds the matrix as cuBLAS wants it, [n_lat x nff] column-major)
+                cublasGemmEx(cub, td ? CUBLAS_OP_N : CUBLAS_OP_T, CUBLAS_OP_N, n_lat, n, nff, t_alpha + 2 * i + 1, t_w + ((size_t) 2 * i + 1) * wsz, CUDA_R_16F, td ? n_lat : nff,
                              t_hh + (size_t) lo * nff, CUDA_R_16F, nff, g_zero, t_o + (size_t) lo * n_lat, CUDA_R_32F, n_lat,
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                 lo += n;
@@ -1684,7 +1801,7 @@ struct Engine::Impl : Scratch {
         tm.expert_ms += cpu_ms;
         prof("moe cpu exp");
         CU(cudaMemcpy(d_miss, h_lat, (size_t) B * n_lat * sizeof(float), cudaMemcpyHostToDevice));
-        k_exp_combine<<<dim3(nb(n_lat), B), 256>>>(lat_out, d_miss, exp_o, d_ctl + 2 * P, n_used, n_lat);
+        k_exp_combine<<<dim3(nb(n_lat), B), 256>>>(lat_out, d_miss, exp_o, d_ctl + 2 * P, n_used, n_lat, nullptr, td ? xc_nff / 1024 : 1);
         if (trace_f) {                         // record: -B, n, keys (one MoE layer of B tokens)
             const int32_t hd[2] = {-B, (int32_t) used_keys.size()};
             fwrite(hd, 4, 2, trace_f); fwrite(used_keys.data(), 4, used_keys.size(), trace_f);
@@ -2027,6 +2144,16 @@ struct Engine::Impl : Scratch {
                     std::future<double> fut = std::async(std::launch::async, moe_front(l, B, false));
                     layer_mix(l);
                     moe_shared(l, B);
+                    if (B <= 1 + SPEC_MAX && !profile && wait_stats) {
+                        // how long the pass waits for this layer's CPU experts once the GPU is through with
+                        // what it could do meanwhile
+                        CU(cudaStreamSynchronize(0));
+                        const double w0 = now_ms();
+                        const double jm = fut.get();
+                        const double wt = now_ms() - w0;
+                        ws_wait[il] += wt; ws_job[il] += jm; ws_miss[il] += (double) ws_last_miss; ++ws_n;
+                        layer_moe_finish(l, jm);
+                    } else
                     layer_moe_finish(l, fut.get());
                 } else if (l.n_ff_exp) {
                     layer_mixer(l);

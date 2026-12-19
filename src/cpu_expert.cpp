@@ -42,6 +42,98 @@ void mxfp4_matvec(const uint8_t * W, int r0, int r1, int nblk, const float * x, 
     }
 }
 
+void mxfp4_transpose(const uint8_t * W, int rows, int cols, uint8_t * dst) {
+    const int G = cols / 32, hb = rows / 2;
+    uint8_t * exps = dst;
+    uint8_t * nibs = dst + (size_t) G * rows;
+    memset(nibs, 0, (size_t) cols * hb);
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t * p = W + (size_t) r * G * 17;
+        const int sh = (r & 1) * 4;
+        for (int g = 0; g < G; ++g, p += 17) {
+            exps[(size_t) g * rows + r] = p[0];
+            uint8_t * col = nibs + (size_t) g * 32 * hb + (r >> 1);
+            for (int m = 0; m < 16; ++m) {
+                col[(size_t) m * hb] |= (uint8_t) ((p[1 + m] & 15) << sh);
+                col[(size_t) (m + 16) * hb] |= (uint8_t) ((p[1 + m] >> 4) << sh);
+            }
+        }
+    }
+}
+
+void mxfp4_down_sparse(const uint8_t * T, int rows, int cols, const float * h, int j0, int j1, float * out) {
+    // Accumulators stay in the order the nibbles decode to: per 128 rows, the 64 even rows and
+    // then the 64 odd ones. A group of 32 columns shares its scales, applied once per group.
+    enum { MAXR = 2048 };
+    if (rows > MAXR || (rows & 127)) return;
+    const int G = cols / 32, hb = rows / 2, nq = rows / 128, nv = rows / 16;
+    const uint8_t * exps = T;
+    const uint8_t * nibs = T + (size_t) G * rows;
+    const __m512i lut  = _mm512_broadcast_i32x4(_mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12));
+    const __m512i mask = _mm512_set1_epi8(0x0f);
+    alignas(64) float acc[MAXR], tot[MAXR];
+    for (int i = 0; i < nv; ++i) _mm512_store_ps(tot + i * 16, _mm512_setzero_ps());
+    for (int g = j0 / 32; g < j1 / 32; ++g) {
+        const float * hg = h + g * 32;
+        const __mmask16 m0 = _mm512_cmp_ps_mask(_mm512_loadu_ps(hg), _mm512_setzero_ps(), _CMP_NEQ_OQ);
+        const __mmask16 m1 = _mm512_cmp_ps_mask(_mm512_loadu_ps(hg + 16), _mm512_setzero_ps(), _CMP_NEQ_OQ);
+        uint32_t act = (uint32_t) m0 | ((uint32_t) m1 << 16);
+        if (!act) continue;
+        bool first = true;
+        while (act) {
+            const int j = g * 32 + __builtin_ctz(act);
+            act &= act - 1;
+            const __m512 hj = _mm512_set1_ps(h[j]);
+            const uint8_t * col = nibs + (size_t) j * hb;
+            for (int q = 0; q < nq; ++q) {
+                const __m512i v  = _mm512_loadu_si512(col + q * 64);
+                const __m512i lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(v, mask));
+                const __m512i hi = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(v, 4), mask));
+                float * a = acc + q * 128;
+                for (int k = 0; k < 4; ++k) {
+                    const __m512 wl = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(lo, k)));
+                    const __m512 wh = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(hi, k)));
+                    if (first) {
+                        _mm512_store_ps(a + k * 16, _mm512_mul_ps(wl, hj));
+                        _mm512_store_ps(a + 64 + k * 16, _mm512_mul_ps(wh, hj));
+                    } else {
+                        _mm512_store_ps(a + k * 16, _mm512_fmadd_ps(wl, hj, _mm512_load_ps(a + k * 16)));
+                        _mm512_store_ps(a + 64 + k * 16, _mm512_fmadd_ps(wh, hj, _mm512_load_ps(a + 64 + k * 16)));
+                    }
+                }
+            }
+            first = false;
+        }
+        // tot += acc * 2^(e - 128); the scales of rows 128q .. 128q+127: even bytes, then odd bytes
+        const uint8_t * eg = exps + (size_t) g * rows;
+        for (int q = 0; q < nq; ++q) {
+            for (int half = 0; half < 2; ++half) {
+                const __m512i e16 = _mm512_loadu_si512(eg + q * 128 + half * 64);       // 64 scales: 32 even, 32 odd rows
+                const __m256i ev = _mm512_cvtepi16_epi8(e16);                           // even rows
+                const __m256i od = _mm512_cvtepi16_epi8(_mm512_srli_epi16(e16, 8));     // odd rows
+                for (int part = 0; part < 2; ++part) {
+                    const __m256i src = part ? od : ev;
+                    for (int k = 0; k < 2; ++k) {
+                        const __m512i e = _mm512_cvtepu8_epi32(_mm256_extracti128_si256(src, k));
+                        const __mmask16 small = _mm512_cmplt_epu32_mask(e, _mm512_set1_epi32(2));
+                        const __m512i big = _mm512_slli_epi32(_mm512_sub_epi32(e, _mm512_set1_epi32(1)), 23);
+                        const __m512i tiny = _mm512_sllv_epi32(_mm512_set1_epi32(0x00200000), e);
+                        const __m512 sc = _mm512_castsi512_ps(_mm512_mask_blend_epi32(small, big, tiny));
+                        float * a = acc + q * 128 + part * 64 + half * 32 + k * 16;
+                        float * t = tot + q * 128 + part * 64 + half * 32 + k * 16;
+                        _mm512_store_ps(t, _mm512_fmadd_ps(_mm512_load_ps(a), sc, _mm512_load_ps(t)));
+                    }
+                }
+            }
+        }
+    }
+    for (int q = 0; q < nq; ++q)
+        for (int m = 0; m < 64; ++m) {
+            out[q * 128 + 2 * m] += tot[q * 128 + m];
+            out[q * 128 + 2 * m + 1] += tot[q * 128 + 64 + m];
+        }
+}
+
 namespace {
 
 template <int T>
