@@ -246,7 +246,7 @@ struct Engine::Impl : Scratch {
     bool save_mid = false;                     // this forward pass is speculative: one real token and guesses behind it
     static constexpr int SPEC_MAX = 2;         // guesses per pass
     int spec_B = 0;                            // tokens of the last speculative pass
-    float spec_min = getenv("NC_SPEC_MIN") ? (float) atof(getenv("NC_SPEC_MIN")) : 0.30f;       // below: no guess goes along
+    float spec_min = getenv("NC_SPEC_MIN") ? (float) atof(getenv("NC_SPEC_MIN")) : 0.50f;       // below: no guess goes along (a guess row costs 7.4 ms, a pass 9 ms more: even at 45 %)
     float spec_chain1 = getenv("NC_SPEC_CHAIN1") ? (float) atof(getenv("NC_SPEC_CHAIN1")) : 0.90f;   // from here: a second guess is tried
     float spec_chain2 = getenv("NC_SPEC_CHAIN2") ? (float) atof(getenv("NC_SPEC_CHAIN2")) : 0.70f;   // and goes along if it is this sure
     std::vector<int32_t> hist;                 // tokens by position

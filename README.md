@@ -13,7 +13,7 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB DDR5-6400, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, 12-turn chat session through the server, `--ctx 262144` | 67 to 87 tok/s (76 on average) | 20.5 tok/s |
+| Generation, 12-turn chat session through the server, `--ctx 262144` | 67 to 86 tok/s (77 on average) | 20.5 tok/s |
 | The same session with `top_p` 0.95 in the requests | 77 tok/s (53 before the sampler was vectorized) | |
 | Generation, 2 / 4 chat requests at the same time (`--parallel`), all of them together | 86 to 96 / 96 to 108 tok/s | |
 | An image in the prompt: 900 x 600 px / 16:9 screenshot / full size (1540 x 1540), until the first token | 0.9 to 1.5 s / 2.3 s / 4.5 s | |
@@ -65,7 +65,7 @@ token after next. Its guess runs through the trunk in the same pass as the real
 token (1.45 times the cost of one token); if the trunk agrees, two tokens are
 done, if not, the recurrent layers fall back to a saved state, so a wrong guess
 never changes the output. How many guesses go along depends on the head's
-probability for them: none below 30 %, a second chained guess when the first has
+probability for them: none below 50 %, a second chained guess when the first has
 90 % and the second 70 %. The head only reads the output rows of 32,768 likely
 tokens instead of the whole 805 MB matrix. Making a guess takes about 1 ms: the
 extra layer's experts are computed for the guessed position only, and the CPU's
@@ -96,7 +96,7 @@ expert in VRAM.
 **Sampling.** The next token is drawn on the host from all 131,072 logits. The passes over
 them (maximum, candidates within 40 nats, exp, running sum) are AVX-512 kernels: 0.05 ms per
 sampled row, where a scalar exp took 0.6 ms (a pass samples up to three rows; the chat session
-went from 72 to 76 tok/s). `top_p` and `top_k` do not sort the vocabulary: the probabilities are
+went from 72 to 76 tok/s; 77 with the guess threshold below). `top_p` and `top_k` do not sort the vocabulary: the probabilities are
 counted by power of two and only the bucket where the limit falls is ordered, 0.25 ms instead
 of 6.5 ms per row.
 
@@ -110,7 +110,10 @@ agent-like requests; `tools/cache_replay.py`, `tools/spec_log.py`):
   use count in the score changes nothing.
 - A pass costs about 9 ms plus 7.4 ms per token row, so a guess pays from 45 % acceptance on.
   The head is too sure of itself when tokens are sampled at temperature 0.7: guesses it gives
-  0.8 to 0.9 are accepted 61 % of the time, 0.99 and more 98 %.
+  0.8 to 0.9 are accepted 61 % of the time, 0.99 and more 98 %. Guesses used to go along from
+  0.3; from 0.5 (`NC_SPEC_MIN`) the chat session runs at 76.9 instead of 75.6 tok/s and the
+  agent-like requests at 83.6 instead of 82.0 (three runs each). 0.45, 0.6 and 0.7 are within
+  a run's spread of that, and the thresholds of the second guess are where the log puts them.
 - Guesses copied from the context (the tokens that followed the last time the same 6 or more
   tokens occurred, as in "prompt lookup decoding"), up to 8 per pass: 80 % of them are right
   where there is a match, but the 7.4 ms per row leave 2 % at best on code edits and quoting
