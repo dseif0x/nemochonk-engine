@@ -261,7 +261,11 @@ pass with 4 requests takes about 36 ms instead of 4 x 16.
 | 4 | 24 to 27 | 96 to 108 |
 | 7 to 8 | 12 to 14 | 86 to 107 |
 
-(Different chat conversations, `--ctx 262144`. With the same text in every
+(Different chat conversations, `--ctx 262144`. Measured again after the sampler was vectorized:
+42 to 52 tok/s each with 2 requests and 25 to 28 with 4, against 44 to 46 and 25 to 27 with the
+binary before, three and two runs: within the spread. A pass of 2 requests takes 21 ms, of 4
+requests 36 ms, as before; each request samples in its own thread, so the sampler was never
+in the way here. 8 conversations on the 4 slots: 69 tok/s over the whole run, queueing included. With the same text in every
 sequence, `nc-run --batch-test`, it is 98 / 122 / 134 tok/s for 2 / 4 / 8:
 different conversations ask for different experts, more of them are not in
 VRAM and the CPU has to compute them.) So the gain is real but far from
