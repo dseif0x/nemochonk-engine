@@ -25,6 +25,26 @@ void mxfp4_transpose(const uint8_t * W, int rows, int cols, uint8_t * dst);
 // out[r] += sum over the columns j in [j0, j1) with h[j] != 0 of W[r][j] * h[j]   (j0, j1 multiples of 32)
 void mxfp4_down_sparse(const uint8_t * T, int rows, int cols, const float * h, int j0, int j1, float * out);
 
+// ---- sampling over the vocabulary (the sampler is called for every generated token and every guess)
+float vec_max(const float * x, int n);
+int vec_argmax(const float * x, int n);          // the first index of the maximum
+// The entries >= floor, in order: values to vals, their indices to ids (room for n + 16 each). Returns the count.
+int vec_select_ge(const float * x, int n, float floor, float * vals, int32_t * ids);
+// vals[i] = exp((vals[i] - mx) * inv_t), in place. Returns their sum.
+double vec_exp_scaled(float * vals, int n, float mx, float inv_t);
+// The first i whose running sum of vals reaches r, or n - 1.
+int vec_pick(const float * vals, int n, double r);
+// For values in (0, 1]: bucket b holds those in (2^-(b+1), 2^-b] (b < 64; smaller ones are in the last).
+// Counts and sums per bucket; bucket_of() is the same rule for one value.
+void vec_buckets(const float * vals, int n, int * count, double * sum);
+inline int bucket_of(float v) {
+    uint32_t u; __builtin_memcpy(&u, &v, 4);
+    const int e = 127 - (int) ((u >> 23) & 255) - ((u & 0x7fffff) == 0);     // v = 2^-k is the top of bucket k
+    return e < 0 ? 0 : e > 63 ? 63 : e;
+}
+// 1 / sum of exp(lg[i] - lg[best]) over the entries above lg[best] - below
+float vec_top_prob(const float * lg, int n, int best, float below);
+
 // Squared ReLU with the tanh clamp, in place: relu(c*tanh(h/c))^2
 void relu_sqr_clamp(float * h, int n, float clamp);
 

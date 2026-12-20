@@ -176,6 +176,107 @@ void mxfp4_matvec_multi(const uint8_t * W, int r0, int r1, int nblk, const float
     }
 }
 
+namespace {
+
+// exp for 16 floats (Cephes expf: about 1 ulp)
+inline __m512 exp512(__m512 x) {
+    x = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(-87.0f)), _mm512_set1_ps(88.0f));
+    const __m512 fx = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    x = _mm512_fnmadd_ps(fx, _mm512_set1_ps(0.693359375f), x);
+    x = _mm512_fnmadd_ps(fx, _mm512_set1_ps(-2.12194440e-4f), x);
+    const __m512 z = _mm512_mul_ps(x, x);
+    __m512 y = _mm512_set1_ps(1.9875691500e-4f);
+    y = _mm512_fmadd_ps(y, x, _mm512_set1_ps(1.3981999507e-3f));
+    y = _mm512_fmadd_ps(y, x, _mm512_set1_ps(8.3334519073e-3f));
+    y = _mm512_fmadd_ps(y, x, _mm512_set1_ps(4.1665795894e-2f));
+    y = _mm512_fmadd_ps(y, x, _mm512_set1_ps(1.6666665459e-1f));
+    y = _mm512_fmadd_ps(y, x, _mm512_set1_ps(5.0000001201e-1f));
+    y = _mm512_add_ps(_mm512_fmadd_ps(y, z, x), _mm512_set1_ps(1.0f));
+    return _mm512_scalef_ps(y, fx);
+}
+inline double sum16(__m512 v) {
+    return _mm512_reduce_add_pd(_mm512_add_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(v)), _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1))));
+}
+inline __mmask16 tail_mask(int n) { return (__mmask16) ((1u << n) - 1); }
+
+} // namespace
+
+float vec_max(const float * x, int n) {
+    __m512 m = _mm512_set1_ps(-INFINITY);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) m = _mm512_max_ps(m, _mm512_loadu_ps(x + i));
+    if (i < n) m = _mm512_mask_max_ps(m, tail_mask(n - i), m, _mm512_maskz_loadu_ps(tail_mask(n - i), x + i));
+    return _mm512_reduce_max_ps(m);
+}
+
+int vec_argmax(const float * x, int n) {
+    const __m512 m = _mm512_set1_ps(vec_max(x, n));
+    for (int i = 0; i < n; i += 16) {
+        const __mmask16 lm = i + 16 <= n ? (__mmask16) 0xffff : tail_mask(n - i);
+        const __mmask16 e = _mm512_mask_cmp_ps_mask(lm, _mm512_maskz_loadu_ps(lm, x + i), m, _CMP_EQ_OQ);
+        if (e) return i + __builtin_ctz(e);
+    }
+    return 0;
+}
+
+int vec_select_ge(const float * x, int n, float floor, float * vals, int32_t * ids) {
+    const __m512 f = _mm512_set1_ps(floor);
+    __m512i idx = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m512i step = _mm512_set1_epi32(16);
+    int cnt = 0;
+    for (int i = 0; i < n; i += 16, idx = _mm512_add_epi32(idx, step)) {
+        const __mmask16 lm = i + 16 <= n ? (__mmask16) 0xffff : tail_mask(n - i);
+        const __m512 v = _mm512_maskz_loadu_ps(lm, x + i);
+        const __mmask16 m = _mm512_mask_cmp_ps_mask(lm, v, f, _CMP_GE_OQ);
+        // (compress in the register and store all 16: a compressing store is slow on Zen)
+        _mm512_storeu_ps(vals + cnt, _mm512_maskz_compress_ps(m, v));
+        _mm512_storeu_si512(ids + cnt, _mm512_maskz_compress_epi32(m, idx));
+        cnt += __builtin_popcount(m);
+    }
+    return cnt;
+}
+
+double vec_exp_scaled(float * vals, int n, float mx, float inv_t) {
+    const __m512 vm = _mm512_set1_ps(mx), vt = _mm512_set1_ps(inv_t);
+    __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+    for (int i = 0; i < n; i += 16) {
+        const __mmask16 lm = i + 16 <= n ? (__mmask16) 0xffff : tail_mask(n - i);
+        const __m512 e = _mm512_maskz_mov_ps(lm, exp512(_mm512_mul_ps(_mm512_sub_ps(_mm512_maskz_loadu_ps(lm, vals + i), vm), vt)));
+        _mm512_mask_storeu_ps(vals + i, lm, e);
+        s0 = _mm512_add_pd(s0, _mm512_cvtps_pd(_mm512_castps512_ps256(e)));
+        s1 = _mm512_add_pd(s1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(e, 1)));
+    }
+    return _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
+}
+
+int vec_pick(const float * vals, int n, double r) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const double b = sum16(_mm512_loadu_ps(vals + i));
+        if (r - b <= 0) break;
+        r -= b;
+    }
+    for (; i < n; ++i) { r -= vals[i]; if (r <= 0) return i; }
+    return n - 1;
+}
+
+void vec_buckets(const float * vals, int n, int * count, double * sum) {
+    for (int b = 0; b < 64; ++b) { count[b] = 0; sum[b] = 0; }
+    for (int i = 0; i < n; ++i) { const int b = bucket_of(vals[i]); ++count[b]; sum[b] += vals[i]; }
+}
+
+float vec_top_prob(const float * lg, int n, int best, float below) {
+    const __m512 vb = _mm512_set1_ps(lg[best]), cut = _mm512_set1_ps(lg[best] - below);
+    double sum = 0;
+    for (int i = 0; i < n; i += 16) {
+        const __mmask16 lm = i + 16 <= n ? (__mmask16) 0xffff : tail_mask(n - i);
+        const __m512 v = _mm512_maskz_loadu_ps(lm, lg + i);
+        const __mmask16 m = _mm512_mask_cmp_ps_mask(lm, v, cut, _CMP_GT_OQ);
+        if (m) sum += sum16(_mm512_maskz_mov_ps(m, exp512(_mm512_sub_ps(v, vb))));
+    }
+    return (float) (1.0 / sum);
+}
+
 void relu_sqr_clamp(float * h, int n, float c) {
     for (int i = 0; i < n; ++i) {
         float v = h[i];

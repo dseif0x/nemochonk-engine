@@ -13,7 +13,8 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB DDR5-6400, model in the page cache.
 
 | | this engine | llama.cpp (same GGUF) |
 |---|---|---|
-| Generation, 12-turn chat session through the server, `--ctx 262144` | 67 to 81 tok/s (75 on average) | 20.5 tok/s |
+| Generation, 12-turn chat session through the server, `--ctx 262144` | 67 to 87 tok/s (76 on average) | 20.5 tok/s |
+| The same session with `top_p` 0.95 in the requests | 77 tok/s (53 before the sampler was vectorized) | |
 | Generation, 2 / 4 chat requests at the same time (`--parallel`), all of them together | 86 to 96 / 96 to 108 tok/s | |
 | An image in the prompt: 900 x 600 px / 16:9 screenshot / full size (1540 x 1540), until the first token | 0.9 to 1.5 s / 2.3 s / 4.5 s | |
 | Generation right after a 16K-token prompt, no speculation | 53 tok/s | 1.3 tok/s at 26K |
@@ -91,6 +92,29 @@ expert use is spread widest), 2 ms on the guesses and the rest in the other
 layers and the output head (`NC_WAIT_STATS=1` prints this, and the wait per
 layer). So the lever that remains is the share of expert calls that find their
 expert in VRAM.
+
+**Sampling.** The next token is drawn on the host from all 131,072 logits. The passes over
+them (maximum, candidates within 40 nats, exp, running sum) are AVX-512 kernels: 0.05 ms per
+sampled row, where a scalar exp took 0.6 ms (a pass samples up to three rows; the chat session
+went from 72 to 76 tok/s). `top_p` and `top_k` do not sort the vocabulary: the probabilities are
+counted by power of two and only the bucket where the limit falls is ordered, 0.25 ms instead
+of 6.5 ms per row.
+
+**Looked at and left alone** (measured without the GPU on traces of the chat session and of
+agent-like requests; `tools/cache_replay.py`, `tools/spec_log.py`):
+
+- Cache policy: a replay of the engine's policy gives 64 % hits on the chat session's trace
+  (the engine reports about 60 %). No setting of half-life, threshold and budget gets more
+  than 1 point further at the same number of uploads; 69 % is possible with five times the
+  uploads (56 per pass), which cost the RAM bandwidth the CPU experts need. A second, slow
+  use count in the score changes nothing.
+- A pass costs about 9 ms plus 7.4 ms per token row, so a guess pays from 45 % acceptance on.
+  The head is too sure of itself when tokens are sampled at temperature 0.7: guesses it gives
+  0.8 to 0.9 are accepted 61 % of the time, 0.99 and more 98 %.
+- Guesses copied from the context (the tokens that followed the last time the same 6 or more
+  tokens occurred, as in "prompt lookup decoding"), up to 8 per pass: 80 % of them are right
+  where there is a match, but the 7.4 ms per row leave 2 % at best on code edits and quoting
+  and nothing on chat.
 
 ## Ablating a direction (`--ablate`)
 
@@ -328,7 +352,9 @@ the MTP layer), `--bf16`, `--bf16-head`, `--dump-logits f`, `--dump-layers f`.
 Environment switches for measurements: `NC_PROFILE=1` (time, weight bytes and GB/s
 per stage while generating), `NC_FAKE_HITS=1` (every expert counts as cached:
 timing only, wrong output), `NC_TRACE=file` (expert use per pass, for
-`tools/cache_sim.py`). The tuning knobs (`NC_XC_*`, `NC_SPEC_*`, `NC_DRAFT_N`,
+`tools/cache_replay.py`), `NC_SPEC_LOG=file` (every draft with the head's confidence and each
+request's context, for `tools/spec_log.py`; the second guess is then always computed), `NC_WAIT_STATS=1`
+(the timeline of a generation pass and the wait for the CPU experts per layer). The tuning knobs (`NC_XC_*`, `NC_SPEC_*`, `NC_DRAFT_N`,
 `NC_MM_*`, `NC_TURBO_MIN`, `NC_GEMM_MIN_B`, `NC_KV_STATIC`) are the `getenv` calls
 in `src/engine.cu`, each with its default and a comment.
 
@@ -363,6 +389,10 @@ after the other and then in one pass, compares tokens and logits and prints both
   2e-7; against the llama.cpp reference on 4,096 tokens the top token is the same
   at 99.1 to 99.2 % of the positions with the file and 99.3 % without (KL 0.0006
   either way), which is the spread between two runs of the same build.
+- Sampler (`tools/sampler_test.cpp`): against the scalar sampler it replaced, on 300 rows of
+  131,072 logits each: the same token for the same seed with temperature alone; with `top_p`
+  or `top_k` the same set of tokens to draw from (they are drawn in token order now, so a seed
+  gives other tokens than before).
 - Tokenizer: identical ids to `llama-tokenize` on 150,000 tokens. Chat template:
   equal to the original Jinja template on 7 cases (`tools/template_check.py`).
 

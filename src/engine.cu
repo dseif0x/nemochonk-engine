@@ -278,7 +278,11 @@ struct Engine::Impl : Scratch {
     double ws_started = 0, ws_lat[64] = {}, ws_gpu[64] = {};
     enum { TL_ROUTE, TL_WINDOW, TL_WAIT, TL_TAIL, TL_OTHER, TL_HEAD, TL_BETWEEN, TL_N };
     double tl_acc[TL_N] = {}, tl_end = 0; long tl_n = 0, tl_tok = 0;
-    double tl_draft1 = 0, tl_draft2 = 0, tl_cache = 0;
+    double tl_draft1 = 0, tl_draft2 = 0, tl_cache = 0, tl_reject = 0;
+    // NC_SPEC_LOG=file: one line per draft (sequence, position, token, guesses and how sure the head was), for
+    // choosing the thresholds; the second guess is then always computed
+    FILE * spec_log = getenv("NC_SPEC_LOG") ? fopen(getenv("NC_SPEC_LOG"), "w") : nullptr;
+    std::vector<int> spec_log_pos;
     void prof(const char * name) {
         if (!profile) return;
         cudaDeviceSynchronize();
@@ -333,7 +337,7 @@ struct Engine::Impl : Scratch {
             double tsum = 0; for (double v : tl_acc) tsum += v;
             fprintf(stderr, "timeline of a pass (%ld passes, %.2f tokens each, %.2f ms):\n", tl_n, (double) tl_tok / tl_n, tsum / tl_n);
             for (int k = 0; k < TL_N; ++k) fprintf(stderr, "  %-48s %6.2f ms  %4.1f %%\n", tn[k], tl_acc[k] / tl_n, 100 * tl_acc[k] / tsum);
-            fprintf(stderr, "  of the time between passes: first guess %.2f ms, second guess %.2f ms, cache upkeep %.2f ms\n", tl_draft1 / tl_n, tl_draft2 / tl_n, tl_cache / tl_n);
+            fprintf(stderr, "  of the time between passes: first guess %.2f ms, second guess %.2f ms, cache upkeep %.2f ms, taking guesses back %.2f ms\n", tl_draft1 / tl_n, tl_draft2 / tl_n, tl_cache / tl_n, tl_reject / tl_n);
             fprintf(stderr, "  total: job %.2f ms, wait %.2f ms, start delay %.2f ms, GPU window %.2f ms per pass\n", tj / passes, tw / passes, tl / passes, tg / passes);
         }
         if (!getenv("NC_EXPERT_STATS") || xc_count.empty()) return;
@@ -2258,10 +2262,7 @@ struct Engine::Impl : Scratch {
 
     // the probability of the largest of n logits (those more than 20 below it do not count)
     static float top_prob(const float * lg, int n, int best) {
-        const float cut = lg[best] - 20.0f;
-        float sum = 0.0f;
-        for (int i = 0; i < n; ++i) if (lg[i] > cut) sum += expf(lg[i] - lg[best]);
-        return 1.0f / sum;
+        return vec_top_prob(lg, n, best, 20.0f);
     }
     int32_t draft(int32_t next) {
         if (!has_mtp) throw std::runtime_error("no MTP head");
@@ -2331,6 +2332,22 @@ struct Engine::Impl : Scratch {
         guesses[0] = draft(next);
         const double t1 = now_ms();
         tl_draft1 += t1 - t0;
+        if (spec_log) {
+            const float p1 = draft_p;
+            const int32_t g2 = SPEC_MAX >= 2 ? draft_more(guesses[0]) : -1;
+            const float p2 = draft_p;
+            const int ng = p1 < spec_min ? 0 : p1 >= spec_chain1 && g2 >= 0 && p2 >= spec_chain2 ? 2 : 1;
+            if (spec_log_pos.size() <= (size_t) bound) spec_log_pos.resize(bound + 1, -1);
+            if (spec_log_pos[bound] < 0 || n_pos < spec_log_pos[bound] || n_pos > spec_log_pos[bound] + 1 + SPEC_MAX) {   // a new request: its context
+                fprintf(spec_log, "H %d %d", bound, n_pos);
+                for (int i = 0; i < n_pos; ++i) fprintf(spec_log, " %d", hist[i]);
+                fprintf(spec_log, "\n");
+            }
+            spec_log_pos[bound] = n_pos;
+            fprintf(spec_log, "D %d %d %d %d %.4f %d %.4f %d\n", bound, n_pos, next, guesses[0], p1, g2, p2, ng);
+            if (ng == 2) guesses[1] = g2;
+            return ng;
+        }
         if (draft_p < spec_min) return 0;
         if (draft_p >= spec_chain1 && SPEC_MAX >= 2) {
             const int32_t g2 = draft_more(guesses[0]);
@@ -2352,6 +2369,8 @@ struct Engine::Impl : Scratch {
     void reject(int n_drop) {
         const int keep = spec_B - n_drop;      // tokens of the pass that stay (>= 1)
         if (n_drop <= 0 || keep < 1) return;
+        const double t0 = now_ms();
+        struct T { double & acc; double t0; ~T() { acc += now_ms() - t0; } } t_{tl_reject, t0};
         const size_t cb = (size_t) gC * (gK - 1), sb = (size_t) gH * gV * gD;
         for (auto & l : layers) {
             if (!l.recr) continue;
@@ -2644,6 +2663,7 @@ struct Engine::Impl : Scratch {
         const int small = has_other ? 2 * Bset : Bset;      // the pipelined batch
         // room for the whole prompt at once; a conversation that is much shorter than the last one gives memory back
         kv_need(n_pos + n + 1, true);
+        tl_end = 0;                        // (the timeline's time between passes: of one request)
         prompt_w = n > prompt_span ? (float) prompt_span / (float) n : 1.0f;
         prompt_fw = n > prompt_fspan ? (float) prompt_fspan / (float) n : 1.0f;
         int n_wide_tok = 0;
