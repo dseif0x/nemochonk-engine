@@ -278,7 +278,7 @@ struct Engine::Impl : Scratch {
     double ws_started = 0, ws_lat[64] = {}, ws_gpu[64] = {};
     enum { TL_ROUTE, TL_WINDOW, TL_WAIT, TL_TAIL, TL_OTHER, TL_HEAD, TL_BETWEEN, TL_N };
     double tl_acc[TL_N] = {}, tl_end = 0; long tl_n = 0, tl_tok = 0;
-    double tl_draft1 = 0, tl_draft2 = 0, tl_cache = 0, tl_reject = 0;
+    double tl_draft1 = 0, tl_draft2 = 0, tl_cache = 0, tl_reject = 0, tl_sl = 0, tl_mwait = 0, tl_mhead = 0, tl_mfront = 0; long tl_mtok = 0;
     // NC_SPEC_LOG=file: one line per draft (sequence, position, token, guesses and how sure the head was), for
     // choosing the thresholds; the second guess is then always computed
     FILE * spec_log = getenv("NC_SPEC_LOG") ? fopen(getenv("NC_SPEC_LOG"), "w") : nullptr;
@@ -312,6 +312,7 @@ struct Engine::Impl : Scratch {
             xu_thread.join();
         }
         save_hot_file();
+        if (tk_check) fprintf(stderr, "top-k check: %ld selections compared with the one-block kernel, %ld differ\n", tk_checked, tk_bad);
         if (tp_calls) fprintf(stderr, "expert waves: %ld GEMM calls, host time in the calls %.2f s%s\n", tp_calls, tp_gemm_host / 1e3, tprof ? "" : " (NC_TPROF=1 for GPU times)");
         if (tprof) fprintf(stderr, "expert waves: wait+decode %.2f s, GEMM+act %.2f s\n", tp_dec / 1e3, tp_gemm / 1e3);
         if (up_bytes && getenv("NC_PROFILE"))
@@ -338,6 +339,7 @@ struct Engine::Impl : Scratch {
             fprintf(stderr, "timeline of a pass (%ld passes, %.2f tokens each, %.2f ms):\n", tl_n, (double) tl_tok / tl_n, tsum / tl_n);
             for (int k = 0; k < TL_N; ++k) fprintf(stderr, "  %-48s %6.2f ms  %4.1f %%\n", tn[k], tl_acc[k] / tl_n, 100 * tl_acc[k] / tsum);
             fprintf(stderr, "  of the time between passes: first guess %.2f ms, second guess %.2f ms, cache upkeep %.2f ms, taking guesses back %.2f ms\n", tl_draft1 / tl_n, tl_draft2 / tl_n, tl_cache / tl_n, tl_reject / tl_n);
+            fprintf(stderr, "  of the first guess: short list %.2f ms, routing of the draft layer %.2f ms, waiting for its CPU experts %.2f ms, its head %.2f ms; %.2f tokens per draft\n", tl_sl / tl_n, tl_mfront / tl_n, tl_mwait / tl_n, tl_mhead / tl_n, (double) tl_mtok / tl_n);
             fprintf(stderr, "  total: job %.2f ms, wait %.2f ms, start delay %.2f ms, GPU window %.2f ms per pass\n", tj / passes, tw / passes, tl / passes, tg / passes);
         }
         if (!getenv("NC_EXPERT_STATS") || xc_count.empty()) return;
@@ -616,6 +618,11 @@ struct Engine::Impl : Scratch {
             CU(cudaFree(tx)); CU(cudaFree(ty));
         }
         logits_d = dalloc<float>((size_t) head_B * V);
+        if (top_k > 0) {
+            tk_nb = opt.n_ctx / TK_CH + 2;
+            tk_hist = dalloc<int>((size_t) TK_Q * 4096); tk_sel = dalloc<uint32_t>(2 * TK_Q); tk_cnt = dalloc<int>((size_t) TK_Q * tk_nb * 2);
+            CU(cudaMemset(tk_hist, 0, (size_t) TK_Q * 4096 * sizeof(int)));
+        }
         draft_n = has_mtp && out_head.type == T_FP8 ? std::clamp(getenv("NC_DRAFT_N") ? atoi(getenv("NC_DRAFT_N")) : 32768, 0, V / 2) : 0;
         if (draft_n) {
             head_s = out_head; head_s.rows = draft_n;
@@ -1434,6 +1441,11 @@ struct Engine::Impl : Scratch {
         mm(l.wo, gout, gH * gV, upd, E, B);
     }
 
+    // top-k of the indexer scores for a few queries (see k_topk_hist)
+    static constexpr int TK_Q = 16;
+    int * tk_hist = nullptr, * tk_cnt = nullptr; uint32_t * tk_sel = nullptr; int tk_nb = 0;
+    bool tk_old = getenv("NC_TOPK_OLD") != nullptr, tk_check = getenv("NC_TOPK_CHECK") != nullptr;
+    long tk_checked = 0, tk_bad = 0;
     void attention(Layer & l, int B) {
         const int qd = n_head * head_dim;
         mm(l.wq, cur, E, aq, qd, B);
@@ -1505,6 +1517,29 @@ struct Engine::Impl : Scratch {
                 k_indexer_scores<<<dim3((p0 + Bc + IDX_CHUNK - 1) / IDX_CHUNK, Bc), 256>>>(
                     cik, qc, wc, iscore, opt.n_ctx, p0);
                 prof("attn indexer");
+                if (Bc <= TK_Q && tk_hist && !tk_old) {
+                    // a few queries (generation): the selection on the whole card instead of one block per query
+                    const int nblk = (p0 + Bc + TK_CH - 1) / TK_CH;
+                    for (int pass = 0; pass < 3; ++pass) {
+                        k_topk_hist<<<dim3(nblk, Bc), 256>>>(iscore, opt.n_ctx, p0, tk_sel, pass, tk_hist);
+                        k_topk_pick<<<Bc, 1024>>>(tk_hist, tk_sel, pass, top_k);
+                    }
+                    k_topk_count<<<dim3(nblk, Bc), 256>>>(iscore, opt.n_ctx, p0, tk_sel, tk_cnt, tk_nb);
+                    k_topk_offsets<<<Bc, 32>>>(tk_cnt, tk_nb, nblk, tk_sel, top_k);
+                    k_topk_write<<<dim3(nblk, Bc), 256>>>(iscore, opt.n_ctx, p0, tk_sel, tk_cnt, tk_nb, top_k, att_idx, att_m);
+                    if (tk_check) {            // NC_TOPK_CHECK=1: against the one-block kernel
+                        std::vector<int> a((size_t) Bc * top_k), b((size_t) Bc * top_k), ma(Bc), mb(Bc);
+                        CU(cudaMemcpy(a.data(), att_idx, a.size() * sizeof(int), cudaMemcpyDeviceToHost));
+                        CU(cudaMemcpy(ma.data(), att_m, ma.size() * sizeof(int), cudaMemcpyDeviceToHost));
+                        k_topk_select<<<Bc, 1024>>>(iscore, opt.n_ctx, p0, top_k, att_idx, att_m);
+                        CU(cudaMemcpy(b.data(), att_idx, b.size() * sizeof(int), cudaMemcpyDeviceToHost));
+                        CU(cudaMemcpy(mb.data(), att_m, mb.size() * sizeof(int), cudaMemcpyDeviceToHost));
+                        ++tk_checked;
+                        bool same = ma == mb;
+                        for (int t = 0; t < Bc && same; ++t) same = std::equal(a.begin() + (size_t) t * top_k, a.begin() + (size_t) t * top_k + ma[t], b.begin() + (size_t) t * top_k);
+                        if (!same) ++tk_bad;
+                    }
+                } else
                 k_topk_select<<<Bc, 1024>>>(iscore, opt.n_ctx, p0, top_k, att_idx, att_m);
                 prof("attn top-k");
                 idx = att_idx;
@@ -1645,6 +1680,7 @@ struct Engine::Impl : Scratch {
             if (g_cnt[1]) k_mxfp4_mm<4, 4><<<g_cnt[1] * w4, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[1], x, xi, xs, y, rows, nblk, cl, wg);
             if (g_cnt[2]) k_mxfp4_mm<4, 2><<<g_cnt[2] * w4, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[2], x, xi, xs, y, rows, nblk, cl, wg);
             if (g_cnt[3]) k_mxfp4_mm<4, 1><<<g_cnt[3] * w4, 256>>>(xc_pool, d_slots, xc_slot_bytes, off, d_gpair + g_off[3], x, xi, xs, y, rows, nblk, cl, wg);
+            if (profile && !pass) prof("moe gpu up");
         }
         if (profile) {                               // each expert of the pass is read once
             int n_exp = 0;
@@ -2226,8 +2262,10 @@ struct Engine::Impl : Scratch {
             // attention, so the CPU's part runs while the GPU does the attention and the shared expert.
             std::future<double> fut;
             if (last) {
+                const double tf = now_ms();
                 k_rms_norm<<<B, 1024>>>(x0, l.pre_exp_norm, routed, E, rms_eps);
                 fut = std::async(std::launch::async, moe_front(l, B, false));
+                tl_mfront += now_ms() - tf;
             }
             k_rms_norm<<<B, 1024>>>(x0, l.attn_norm, cur, E, rms_eps);
             attention(l, B);
@@ -2236,6 +2274,7 @@ struct Engine::Impl : Scratch {
             if (last) {
                 k_rms_norm<<<B, 1024>>>(res, l.ffn_norm, cur, E, rms_eps);
                 moe_shared(l, B);
+                if (wait_stats) { CU(cudaStreamSynchronize(0)); const double tw = now_ms(); fut.wait(); tl_mwait += now_ms() - tw; }
                 moe_back(l, B, fut.get());
             }
             mtp_pos += B;
@@ -2244,8 +2283,11 @@ struct Engine::Impl : Scratch {
                 k_add<<<nb(E), 256>>>(res + (size_t) (B - 1) * E, upd + (size_t) (B - 1) * E, E);
                 ablate(res + (size_t) (B - 1) * E, 1, n_layer);
                 k_rms_norm<<<1, 1024>>>(res + (size_t) (B - 1) * E, l.shared_head_norm, cur, E, rms_eps);
+                double th = 0;
+                if (wait_stats) { CU(cudaStreamSynchronize(0)); th = now_ms(); }
                 mm(sl_ready ? head_s : out_head, cur, E, logits_d, V, 1);
                 CU(cudaMemcpy(logits, logits_d, (size_t) (sl_ready ? draft_n : V) * sizeof(float), cudaMemcpyDeviceToHost));
+                if (wait_stats) tl_mhead += now_ms() - th;
             }
         }
         prof("mtp");
@@ -2273,7 +2315,8 @@ struct Engine::Impl : Scratch {
         mtp_toks.assign(hist.begin() + mtp_pos, hist.begin() + n_pos);
         mtp_toks.push_back(next);
         mtp_logits.resize(V);
-        if (draft_n && sl_seen >= 16 && (!sl_ready || sl_since >= 32)) sl_refresh();
+        if (draft_n && sl_seen >= 16 && (!sl_ready || sl_since >= 32)) { const double ts = now_ms(); sl_refresh(); if (wait_stats) { CU(cudaStreamSynchronize(0)); tl_sl += now_ms() - ts; } }
+        tl_mtok += (long) mtp_toks.size();
         mtp_run(mtp_toks.data(), (int) mtp_toks.size(), mtp_logits.data());
         mtp_ahead = next;
         const int nl = sl_ready ? draft_n : V;

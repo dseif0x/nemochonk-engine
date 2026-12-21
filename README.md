@@ -18,6 +18,7 @@ RTX 4070 SUPER, Ryzen 7 9850X3D, 64 GB DDR5-6400, model in the page cache.
 | Generation, 2 / 4 chat requests at the same time (`--parallel`), all of them together | 86 to 96 / 96 to 108 tok/s | |
 | An image in the prompt: 900 x 600 px / 16:9 screenshot / full size (1540 x 1540), until the first token | 0.9 to 1.5 s / 2.3 s / 4.5 s | |
 | Generation right after a 16K-token prompt, no speculation | 53 tok/s | 1.3 tok/s at 26K |
+| Generation after a 29K-token prompt (`nc-run --spec`) | 73.5 tok/s (70 before the top-k selection below) | |
 | Prefill, 4,096-token prompt | 1,500 tok/s | 294 tok/s |
 | Prefill, 16K-token prompt | 2,100 tok/s | |
 | Prefill of 16K tokens at position 230,000 | 1,300 tok/s | |
@@ -93,6 +94,18 @@ layers and the output head (`NC_WAIT_STATS=1` prints this, and the wait per
 layer). So the lever that remains is the share of expert calls that find their
 expert in VRAM.
 
+**Long contexts.** Beyond 2,048 tokens each of the 8 attention layers keeps a query's 2,048 best
+positions by indexer score. For the few queries of a generation pass that selection (radix
+select, 12 + 12 + 8 bits) ran in one block per query, so on one of the card's 56 processors,
+and one thread scanned the histograms: per token 1.4 ms at 10K tokens of context, 1.8 ms at
+60K, 3.4 ms at 250K. Now blocks of 4,096 scores fill the histograms on the whole card and the
+bin is found with parallel suffix sums: 0.4 ms at any of these lengths (nine small launches per
+layer). Same positions in the same order: `NC_TOPK_CHECK=1` compares every selection with the
+one-block kernel (26,794 selections of the agent-like load test and 496 with all scores
+tied: none differ), `NC_TOPK_OLD=1` uses the old kernel. A prompt's wide batches keep the
+one-block kernel, there the queries already fill the card. What remains per token at 250K is
+the indexer's scores themselves, 1.6 ms.
+
 **Sampling.** The next token is drawn on the host from all 131,072 logits. The passes over
 them (maximum, candidates within 40 nats, exp, running sum) are AVX-512 kernels: 0.05 ms per
 sampled row, where a scalar exp took 0.6 ms (a pass samples up to three rows; the chat session
@@ -118,6 +131,14 @@ agent-like requests; `tools/cache_replay.py`, `tools/spec_log.py`):
   tokens occurred, as in "prompt lookup decoding"), up to 8 per pass: 80 % of them are right
   where there is a match, but the 7.4 ms per row leave 2 % at best on code edits and quoting
   and nothing on chat.
+
+- The hot list on the models volume (from 2026-12-18): 60 % of the first request's expert
+  calls find their expert in VRAM with it, as with a list saved after the benchmark.
+- The draft: 1.4 ms for the first guess, of which the short list is 0.11 ms, routing 0.16 ms,
+  the wait for the draft layer's CPU experts 0.28 ms and its head 0.26 ms (108 MB, at memory
+  speed); the rest is the layer itself. No single part to remove.
+- The GPU expert kernel reads 4-bit weights at 257 GB/s, which is 514 billion weights per
+  second, more than the FP8 kernels' 415: it is bound by decoding, not by launches.
 
 ## Ablating a direction (`--ablate`)
 

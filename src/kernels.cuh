@@ -751,6 +751,126 @@ __global__ void k_topk_select(const float * __restrict__ score, int ss, int pos0
     if (tid == 0) m[t] = k;
 }
 
+// The same selection for a few queries over a long context, spread over the whole card: the
+// kernel above walks a query's scores with one block (one of the card's 56 processors) and
+// scans its histograms with one thread, 0.2 to 0.4 ms per layer. Here a block takes TK_CH
+// scores and one block per query folds the histograms with parallel suffix sums.
+// Same threshold, same positions, same order.
+//   3 x (k_topk_hist, k_topk_pick), k_topk_count, k_topk_offsets, k_topk_write
+// sel: [B][2] key prefix so far | rank still wanted in it; ghist: [B][4096], zero between calls.
+#define TK_CH 4096
+__global__ void k_topk_hist(const float * __restrict__ score, int ss, int pos0, const uint32_t * __restrict__ sel,
+                            int pass, int * __restrict__ ghist) {
+    __shared__ int hist[4096];
+    const int t = blockIdx.y, n = pos0 + t + 1, base = blockIdx.x * TK_CH;
+    if (base >= n) return;
+    const int sh = pass == 0 ? 20 : pass == 1 ? 8 : 0, nbin = pass == 2 ? 256 : 4096;
+    for (int i = threadIdx.x; i < nbin; i += blockDim.x) hist[i] = 0;
+    __syncthreads();
+    const uint32_t pre = pass ? sel[2 * t] : 0u, himask = pass == 0 ? 0u : pass == 1 ? 0xfff00000u : 0xffffff00u;
+    const float * s = score + (size_t) t * ss;
+    const int end = min(base + TK_CH, n);
+    for (int j = base + threadIdx.x; j < end; j += blockDim.x) {
+        const uint32_t key = float_key(s[j]);
+        if ((key & himask) == pre) atomicAdd(&hist[(key >> sh) & (nbin - 1)], 1);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < nbin; i += blockDim.x) if (hist[i]) atomicAdd(&ghist[t * 4096 + i], hist[i]);
+}
+// One block of 1024 threads per query: the bin in which the wanted rank falls.
+__global__ void k_topk_pick(int * __restrict__ ghist, uint32_t * __restrict__ sel, int pass, int k) {
+    __shared__ int a[4096], b[4096];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int sh = pass == 0 ? 20 : pass == 1 ? 8 : 0, nbin = pass == 2 ? 256 : 4096;
+    const uint32_t pre = pass ? sel[2 * t] : 0u;
+    const int need = pass ? (int) sel[2 * t + 1] : k;
+    int * g = ghist + t * 4096;
+    for (int i = tid; i < 4096; i += 1024) { a[i] = i < nbin ? g[i] : 0; g[i] = 0; }
+    __syncthreads();
+    int * src = a, * dst = b;                 // suffix sums: src[i] = keys in bins >= i
+    for (int d = 1; d < 4096; d <<= 1) {
+        for (int i = tid; i < 4096; i += 1024) dst[i] = src[i] + (i + d < 4096 ? src[i + d] : 0);
+        __syncthreads();
+        int * x = src; src = dst; dst = x;
+    }
+    for (int i = tid; i < nbin; i += 1024) {
+        const int above = i + 1 < 4096 ? src[i + 1] : 0;
+        if ((src[i] >= need || i == 0) && above < need) {       // the highest bin that reaches the rank (bin 0 if none does)
+            sel[2 * t] = pre | ((uint32_t) i << sh);
+            sel[2 * t + 1] = (uint32_t) (need - above);
+        }
+    }
+}
+// cnt: [B][nb][2] keys above the threshold | equal to it, per block of TK_CH scores
+__global__ void k_topk_count(const float * __restrict__ score, int ss, int pos0, const uint32_t * __restrict__ sel,
+                             int * __restrict__ cnt, int nb) {
+    __shared__ int c[2];
+    const int t = blockIdx.y, n = pos0 + t + 1, base = blockIdx.x * TK_CH;
+    if (threadIdx.x < 2) c[threadIdx.x] = 0;
+    __syncthreads();
+    const uint32_t thr = sel[2 * t];
+    const float * s = score + (size_t) t * ss;
+    const int end = min(base + TK_CH, n);
+    int gt = 0, eq = 0;
+    for (int j = base + threadIdx.x; j < end; j += blockDim.x) {
+        const uint32_t key = float_key(s[j]);
+        gt += key > thr; eq += key == thr;
+    }
+    if (gt) atomicAdd(&c[0], gt);
+    if (eq) atomicAdd(&c[1], eq);
+    __syncthreads();
+    if (threadIdx.x < 2) cnt[((size_t) t * nb + blockIdx.x) * 2 + threadIdx.x] = c[threadIdx.x];
+}
+// One small block per query: the counts become the counts before each block; sel[t][1] = ties to take.
+__global__ void k_topk_offsets(int * __restrict__ cnt, int nb, int nblk, uint32_t * __restrict__ sel, int k) {
+    if (threadIdx.x) return;
+    const int t = blockIdx.x;
+    int gt = 0, eq = 0;
+    for (int b = 0; b < nblk; ++b) {
+        int * c = cnt + ((size_t) t * nb + b) * 2;
+        const int g = c[0], e = c[1];
+        c[0] = gt; c[1] = eq; gt += g; eq += e;
+    }
+    sel[2 * t + 1] = (uint32_t) (k - gt);
+}
+__global__ void k_topk_write(const float * __restrict__ score, int ss, int pos0, const uint32_t * __restrict__ sel,
+                             const int * __restrict__ cnt, int nb, int k, int * __restrict__ idx, int * __restrict__ m) {
+    __shared__ int gt_off[257], eq_off[257];
+    const int t = blockIdx.y, tid = threadIdx.x, n = pos0 + t + 1, base = blockIdx.x * TK_CH;
+    const int per = TK_CH / 256;
+    const int lo = min(n, base + tid * per), hi = min(n, lo + per);
+    int * out = idx + (size_t) t * k;
+    if (n <= k) {
+        for (int j = lo; j < hi; ++j) out[j] = j;
+        if (tid == 0 && blockIdx.x == 0) m[t] = n;
+        return;
+    }
+    const uint32_t thr = sel[2 * t];
+    const int need = (int) sel[2 * t + 1];
+    const float * s = score + (size_t) t * ss;
+    int gt = 0, eq = 0;
+    for (int j = lo; j < hi; ++j) {
+        const uint32_t key = float_key(s[j]);
+        gt += key > thr; eq += key == thr;
+    }
+    gt_off[tid + 1] = gt; eq_off[tid + 1] = eq;
+    __syncthreads();
+    if (tid == 0) {
+        const int * c = cnt + ((size_t) t * nb + blockIdx.x) * 2;
+        gt_off[0] = c[0]; eq_off[0] = c[1];
+        for (int i = 1; i <= 256; ++i) { gt_off[i] += gt_off[i - 1]; eq_off[i] += eq_off[i - 1]; }
+    }
+    __syncthreads();
+    int eq_seen = eq_off[tid];
+    int pos = gt_off[tid] + min(eq_seen, need);
+    for (int j = lo; j < hi; ++j) {
+        const uint32_t key = float_key(s[j]);
+        if (key > thr) out[pos++] = j;
+        else if (key == thr) { if (eq_seen < need) out[pos++] = j; ++eq_seen; }
+    }
+    if (tid == 0 && blockIdx.x == 0) m[t] = k;
+}
+
 // logits[t][h][j] = q[t][h] . K[p] * scale with p = idx[t][j] (or j), for j < m[t].
 // One block per (256 selected positions, query): the query (heads x dim) sits in shared
 // memory, every thread takes one position and keeps all heads in registers. Heads and
